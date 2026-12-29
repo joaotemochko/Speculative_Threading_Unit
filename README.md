@@ -6,7 +6,7 @@ It targets the parallelism that lies **beyond the reach of a single core's reord
 
 The STU is not a core. It sits beside a cluster of OoO cores and decides when to fork, what state to send, and whether the result can be kept. Programs need no source changes and no recompilation.
 
-> **Status: work in progress.** This document defines the target architecture. The RTL in `src/` implements it on Supernova and Nebula, in clusters of 2 to 8 cores, with the gaps listed in the Status section. See [Status](#status).
+> **Status: work in progress.** This document defines the target architecture. The RTL in `src/` implements it on Supernova and Nebula, in clusters of 2 to 8 cores, and on a pair of third-party NaxRiscv cores, with the gaps listed in the Status section. See [Status](#status).
 
 ## Why it exists
 
@@ -231,11 +231,44 @@ The RTL runs with two cores: **Supernova** (out of order, commit of 4) and **Neb
 
 **Area and timing (Nangate45, typical corner).** One STU is 0.464 mm² after synthesis and 0.575 mm² after placement and clock tree. That is 6.4 % of a Supernova cluster; with the core hooks the cluster grows 11.5 %. The worst register-to-register path is 2.8 ns after global routing (about 355 MHz). SRAM area is a model, not a compiled macro. There is no power grid or detailed routing yet.
 
+The two performance tables above were measured with commit `e352d53`. The current predictor passes the same correctness tests on both cores, but at latency 10 it gives 1.213x on Supernova and 1.243x on Nebula. It was tuned on NaxRiscv, and those numbers were left as they are.
+
+**NaxRiscv** ([SpinalHDL/NaxRiscv](https://github.com/SpinalHDL/NaxRiscv), RV64GC, out of order, Linux-capable; Linux itself was not run). Two harts with coherent write-back L1D and a shared L2. The hooks are in `integration/naxriscv/`. The baseline is the same core without the STU. Both include a fix for an upstream bug in the load-hazard predictor, whose score wrapped from 7 to 0.
+
+| Set (memory latency 40) | Programs | Gain | Worst program |
+|---|---:|---:|---:|
+| Embench, short runs | 19 | 1.148x | 0.990x |
+| Embench, 4x the repetitions | 19 | 1.235x | 0.994x |
+| Kernels in `tests/kernels.c` | 13 | 1.298x | 0.932x (`histogram`) |
+| `riscv-tests` benchmarks | 10 | 1.156x | 0.997x |
+| **Held out:** CoreMark | 1 | 0.999x | |
+| **Held out:** TACLeBench kernel and sequential | 45 | 1.050x | 0.893x (`matrix1`, 7302 cycles) |
+
+The held-out set was run once, after the RTL was frozen. Six more TACLeBench programs are not counted: four trap on the unmodified core too, and two exceed the simulation time limit.
+
+What changed in the STU for this core:
+
+- **Read-set per word:** one 16-bit mask per line. The store buffer already knows which bytes the worker wrote, so the tracker no longer keeps a write mask.
+- **Store buffer data in SRAM** (`stu_l1_buffer.sv`).
+- **Trip count prediction:** the iterations left are split between the two cores.
+- **Predictor:** two-way table that keeps a profit balance per loop.
+- **Pre-roll:** when the compiler keeps values from earlier iterations in registers, the worker first runs the last 1 to 3 iterations of the head as a draft, and the rebuilt registers are checked against the head at the join. `stencil` goes from 1.00x to 1.65x. No Embench program has this pattern in a hot loop.
+
+STU plus hooks add **8.5 %** to the pair of cores after synthesis (Nangate45, L1 included, L2 not included, SRAM area from a model). There is no placement for this core yet.
+
+| Command | What it does |
+|---|---|
+| `integration/naxriscv/build.sh fetch`, `gen base`, `gen stu` | Clone the tested commit, apply the hooks, generate Verilog |
+| `make nax`, `make nax-test`, `make nax-bench`, `make nax-area` | Build, correctness, performance, area |
+| `tests/isa_nax/run.sh` | `riscv-tests` ISA suite with and without the hooks |
+| `tests/build_reserva.py`, `tests/run_nax.py --dir elf_res` | Held-out set |
+
 Implementation choices for the open decisions: K is chosen per loop (about 1024 instructions per chunk), registers are copied back to the head core, and the LCT trains for 2 iterations.
 
 Not done or different from the text above:
 
 - A STU only borrows the neighbour in its own pair. Idle cores elsewhere in the cluster are not used.
+- On NaxRiscv only stores from the head core are checked against the read-set, so clusters of more than two harts are not covered there.
 - **L1 (Warm)** is implemented but off by default. The clusters have no shared cache to warm.
 - **`min`/`max` reductions** are implemented in the STU but untested.
 - **Overflow** ends the chunk early; the instructions already completed can still commit. If the store buffer cannot hold the writes at all, the chunk is squashed.

@@ -3,44 +3,54 @@
 
 /**
  * @module stu_profit_predictor
- * @brief "Vai compensar?" — um placar saturado por laço acumula ganho e perda.
+ * @brief "Vai compensar, e com quantas iterações?" — uma entrada com tag por laço.
  *
- * Entrada (com tag, indexada pelo PC do início do laço): placar 0..7, maior K que
- * coube no laço e se o lucro já foi medido. Placar >= PROBE aceita. Laço novo
- * começa em PROBE (sondagem); rejeitados sobem 1 ponto a cada volta do
- * envelhecimento e acabam sondados de novo.
+ * Lucro (saldo em ciclos, por laço, não esquecido quando outro laço entra):
+ *   ciclos por 64 instruções num núcleo só são medidos nas iterações de treino;
+ *   cada época soma (h + s) * cpi - ciclos gastos, o que inclui fork, junção e
+ *   squash reais. Saldo >= 0 aceita o laço. Quem fica negativo só é sondado de
+ *   novo depois de 4, 8, 16, 32 voltas do envelhecimento. E cada rejeição segura as
+ *   sondagens de todos os laços ainda não provados, por um tempo que dobra até
+ *   algum dar lucro: num programa sem laços bons o custo tende a zero.
  *
- * Lucro medido: a cada EVAL/REEVAL épocas o laço roda CAL_LEN instruções num
- * núcleo só, e compara-se ciclos/instrução. Os ciclos das épocas incluem fork,
- * junção e squashes, isto é, C_fork, C_commit e C_squash reais.
+ * Voltas: o total de iterações das últimas passagens. Se ele se repete, as que
+ * faltam são divididas ao meio entre os núcleos; senão vale a menor potência de 2
+ * que atinge TARGET_LEN, limitada pelo que já coube no laço (kcap).
  */
 module stu_profit_predictor #(
   parameter int DEPTH         = 64,
   parameter int TARGET_LEN    = 1024,
   parameter int MIN_LEN       = 128,
-  parameter int EVAL_EPOCHS   = 4,
-  parameter int REEVAL_EPOCHS = 32,
-  parameter int CAL_LEN       = 128,
-  parameter int AGE_BITS      = 10
+  parameter bit TRIP          = 1'b1,  // 0 = sem previsão de voltas (ablação)
+  parameter int BUDGET        = 4,     // perda tolerada num laço novo, em unidades de 32 ciclos
+  parameter int OVERHEAD      = 24,    // retomada dos núcleos, que os contadores não veem
+  parameter int AGE_BITS      = 10,
+  parameter int SETTLE        = 512,   // instruções até a L1D do head se refazer depois de uma época
+  parameter int HOLD_BITS     = 13     // 1ª espera depois de uma rejeição: 2^HOLD_BITS ciclos
 )(
   input  wire                      clk,
   input  wire                      rst,
 
   input  stu_pkg::addr_t [stu_pkg::TW-1:0] query_in,          // laços vistos pelo detector
-  output logic [stu_pkg::TW-1:0]   accept_out,
+  output logic [stu_pkg::TW-1:0]   accept_out, proven_out,
+  output logic                     cand_proven_out,
 
   input  stu_pkg::addr_t           head_in,           // candidato
-  input  wire  [15:0]              body_len_in, iters_in,
+  input  wire  [15:0]              body_len_in,
+  input  wire  [15:0]              iters_in,          // iterações desta passagem, dos dois núcleos
   input  wire                      trained_in, cand_v_in,
-  output logic                     ok_out,            // placar aceita e chunk compensa
+  input  wire                      pre_in,            // a época atual/última teve pré-rolagem
+  output logic                     ok_out,            // saldo aceita e chunk compensa
   output logic                     judge_out,         // precisa de amostra serial antes de seguir
-  output logic [stu_pkg::KW-1:0]   k_log_out,
-  output logic [25:0]              chunk_out,
+  output logic [stu_pkg::NW-1:0]   k_out,             // iterações do head na próxima época
+  output logic [25:0]              chunk_out,         // instruções (limite superior)
 
   input  wire                      new_loop_in,
-  input  wire                      exit_in, had_commit_in,
+  input  wire                      trip_v_in,         // o laço terminou (visto por qualquer dos dois)
+  input  wire  [15:0]              trip_in,
+  input  wire                      had_commit_in,
   input  wire                      reject_in,         // L0 ou opaco
-  input  wire                      commit_in, squash_in,
+  input  wire                      epoch_start_in, commit_in, squash_in,
   input  stu_pkg::squash_cause_t   cause_in,
   input  wire                      timeout_in, sync_body_in,
   input  wire                      epoch_cyc_in, serial_cyc_in,
@@ -48,119 +58,224 @@ module stu_profit_predictor #(
   input  wire  [23:0]              h_count_in,
   input  wire  [15:0]              s_count_in,
   input  wire                      s_early_in,        // especulativo encheu antes do head chegar
-  output logic                     unprofitable_out
+  output logic                     rejected_out,      // o candidato está rejeitado
+  output logic                     unprofitable_out   // pulso: rejeitado por prejuízo
 );
   import stu_pkg::*;
-  localparam int HW = $clog2(DEPTH);
-  localparam int KMAX = 10;
-  localparam logic [2:0] PROBE = 3'd4;
+  localparam int SETS = DEPTH / 2;        // 2 vias: laços que se alternam não se apagam
+  localparam int HW = $clog2(SETS);
+  localparam int KMAX = NW - 1;
+  localparam int TRW = 12;
 
-  typedef struct packed { logic v; logic [11:0] tag; logic [2:0] score; logic [KW-1:0] kcap; logic paid; } ent_t;
-  ent_t tab [DEPTH];
-  function automatic logic [HW-1:0] idx(input addr_t a); return a[HW:1]; endfunction
+  typedef struct packed {
+    logic v; logic [11:0] tag;
+    logic signed [6:0] bal;            // saldo; negativo = rejeitado, contando até a próxima sonda
+    logic [1:0] fails;
+    logic [9:0] cpi;                   // ciclos por 64 instruções; 0 = não medido
+    logic [4:0] n_ep;                  // épocas que ainda valem com esta amostra
+    logic [KW-1:0] kcap;
+    logic [TRW-1:0] trip; logic tconf;
+  } ent_t;
+  ent_t [1:0]      tab [SETS];
+  logic [SETS-1:0] mru;                  // via usada por último
+  function automatic logic [HW-1:0] idx(input addr_t a); return a[HW:1] ^ a[2*HW:HW+1]; endfunction
   function automatic logic [11:0]   tg(input addr_t a);  return a[HW+1 +: 12]; endfunction
-  function automatic ent_t look(input ent_t e, input addr_t a);
-    return (e.v && e.tag == tg(a)) ? e : '{v: 1'b1, tag: tg(a), score: PROBE, kcap: KW'(KMAX), paid: 1'b0};
+  function automatic logic way(input ent_t [1:0] t, input logic last, input addr_t a);
+    if (t[0].v && t[0].tag == tg(a)) return 1'b0;
+    if (t[1].v && t[1].tag == tg(a)) return 1'b1;
+    return !t[0].v ? 1'b0 : !t[1].v ? 1'b1 : !last;      // vítima
   endfunction
-  function automatic logic [2:0] up(input logic [2:0] s, input logic [2:0] n);
-    return (s > 3'd7 - n) ? 3'd7 : s + n;
+  function automatic ent_t look(input ent_t [1:0] t, input addr_t a);
+    for (int i = 0; i < 2; i++) if (t[i].v && t[i].tag == tg(a)) return t[i];
+    return '{v: 1'b1, tag: tg(a), bal: 7'(BUDGET), fails: '0, cpi: '0, n_ep: '0, kcap: KW'(KMAX), trip: '0, tconf: 1'b0};
   endfunction
-  function automatic logic [2:0] dn(input logic [2:0] s, input logic [2:0] n);
-    return (s < n) ? 3'd0 : s - n;
+  function automatic ent_t punish(input ent_t e);
+    punish = e;
+    punish.bal = -(7'sd4 <<< e.fails);
+    if (!(&e.fails)) punish.fails = e.fails + 1'b1;
   endfunction
 
   ent_t c;
   assign c = look(tab[idx(head_in)], head_in);
-  always_comb begin
+  always_comb
     for (int s = 0; s < TW; s++) begin
       ent_t e;
       e = look(tab[idx(query_in[s])], query_in[s]);
-      accept_out[s] = (e.score >= PROBE);
+      accept_out[s] = !e.bal[6];
+      proven_out[s] = e.bal > 7'(BUDGET);
     end
-    // K: menor potência de 2 que atinge TARGET_LEN, limitada ao que cabe no laço
-    k_log_out = KW'(KMAX);
-    for (int k = KMAX; k >= 0; k--) if ((26'(body_len_in) << k) >= 26'(TARGET_LEN)) k_log_out = KW'(k);
-    if (k_log_out > c.kcap) k_log_out = c.kcap;
-    chunk_out = 26'(body_len_in) << k_log_out;
+
+  logic [HOLD_BITS+2:0] hold;           // espera até a próxima sondagem
+  logic [1:0]           hold_n;
+
+  // ---------------- tamanho do chunk ----------------
+  logic [KW-1:0]  k_log, r_log;
+  logic [TRW-1:0] left;
+  logic           use_trip, fits;
+  logic [25:0]    chunk;
+  always_comb begin
+    k_log = KW'(KMAX);
+    for (int k = KMAX; k >= 0; k--) if ((26'(body_len_in) << k) >= 26'(TARGET_LEN)) k_log = KW'(k);
+    use_trip = TRIP && c.tconf && 16'(c.trip) > iters_in;
+    left     = c.trip - iters_in[TRW-1:0];
+    r_log    = '0;
+    for (int k = 0; k <= KMAX; k++) if ((left >> k) != '0) r_log = KW'(k);
+    if (!use_trip && k_log > c.kcap) k_log = c.kcap;
+    chunk    = 26'(body_len_in) << k_log;
+    // com o total previsto basta que as duas metades juntas somem MIN_LEN
+    fits     = use_trip ? (left >= TRW'(2)) && ((26'(body_len_in) << r_log) >= 26'(MIN_LEN)) : (chunk >= 26'(MIN_LEN));
   end
-  assign ok_out = (c.score >= PROBE) && (chunk_out >= 26'(MIN_LEN));
+  always_ff @(posedge clk or posedge rst)
+    if (rst) begin ok_out <= 1'b0; k_out <= '0; chunk_out <= '0; end
+    else begin
+      ok_out    <= !c.bal[6] && fits && (hold == '0 || cand_proven_out);
+      k_out     <= NW'(1) << k_log;
+      if (use_trip && r_log <= k_log) k_out <= NW'((left + 1'b1) >> 1);
+      chunk_out <= chunk;
+    end
 
-  // --- lucro medido ---
-  logic [15:0] ser_c, ser_i;
-  logic [19:0] par_c, par_i;
-  logic [5:0]  n_ep;
-  logic        ev_q;
-  logic [19:0] hn_q, sn_q;
-  logic        decide, loses;
-  assign judge_out = (n_ep >= (c.paid ? 6'(REEVAL_EPOCHS) : 6'(EVAL_EPOCHS)));
-  assign decide    = judge_out && cand_v_in && serial_cyc_in && (ser_i >= 16'(CAL_LEN));
-  assign loses     = (36'(par_c) * 36'(ser_i)) >= (36'(ser_c) * 36'(par_i));
-  assign unprofitable_out = decide && loses;
+  // ---------------- ciclos por 64 instruções num núcleo só ----------------
+  logic [9:0] ser_c;
+  logic [6:0] ser_i;
+  logic       sample;
+  logic [10:0] skip;                    // instruções a ignorar: depois de uma época ou de entrar no laço, cache e
+  assign judge_out = (c.n_ep == '0);    // preditores estão frios; depois de um squash, o worker já mexeu nas próximas linhas
+  assign sample    = ser_i[6];
 
-  logic [HW+AGE_BITS-1:0] age;
-  always_ff @(posedge clk or posedge rst) begin
-    if (rst) begin
-      for (int i = 0; i < DEPTH; i++) tab[i] <= '0;
-      ser_c <= '0; ser_i <= '0; par_c <= '0; par_i <= '0; n_ep <= '0; age <= '0;
-      ev_q <= 1'b0; hn_q <= '0; sn_q <= '0;
-    end else begin
-      ent_t e; logic w;
-      age <= age + 1'b1;
-      if (&age[AGE_BITS-1:0]) begin
-        e = tab[age[AGE_BITS +: HW]];
-        if (e.v && e.score < PROBE) begin
-          e.score = e.score + 1'b1;
-          if (e.score == PROBE) begin e.kcap = KW'(KMAX); e.paid = 1'b0; end
-          tab[age[AGE_BITS +: HW]] <= e;
-        end
+  // ---------------- ganho da época ----------------
+  logic [19:0] par_c;
+  logic        g1_v, g2_v, g3_v, g_sq, g_soft, g_mem;
+  addr_t       g_head;
+  logic [19:0] g1_i, g1_c, g2_c;
+  logic [9:0]  g1_cpi;
+  logic [29:0] g2_w;
+  logic signed [24:0] g_diff;
+  logic signed [6:0]  g3_d;
+  assign g_diff = 25'(g2_w[29:6]) - 25'(g2_c) - 25'(OVERHEAD);
+
+  logic [HW+AGE_BITS:0] age;
+  ent_t e, g;
+  logic w, lost;
+  always_comb begin
+    e = c; w = 1'b0;
+    if (sample && cand_v_in) begin
+      // desce de uma vez, sobe pela metade: na dúvida, o núcleo sozinho é rápido
+      e.cpi  = (c.cpi == '0 || ser_c < c.cpi) ? (ser_c | 10'd1) : 10'((11'(c.cpi) + 11'(ser_c) + 11'd1) >> 1);
+      e.n_ep = (c.cpi == '0 || ser_c < c.cpi - (c.cpi >> 3)) ? 5'd4 : 5'd31;       // conferida logo até estabilizar
+      w = 1'b1;
+    end
+    if (trip_v_in) begin
+      logic [TRW-1:0] t, d;
+      t = (trip_in >= 16'((1 << TRW) - 1)) ? '1 : trip_in[TRW-1:0];
+      d = (t > c.trip) ? t - c.trip : c.trip - t;
+      e.tconf = (c.trip != '0) && !(&t) && (d <= (c.trip >> 2));
+      e.trip  = t;
+      if (e.tconf && !c.tconf && c.bal < 7'(BUDGET) && !c.fails[1]) begin   // uma segunda chance: agora dá para dividir direito
+        e.bal = 7'(BUDGET); e.fails = 2'd2;
       end
-
-      if (epoch_cyc_in) par_c <= par_c + 1'b1;
-      if (serial_cyc_in && judge_out && cand_v_in && !ser_c[15]) begin
-        ser_c <= ser_c + 1'b1;
-        ser_i <= ser_i + 16'(popc(h_ret_in));
-      end
-
-      e = c; w = 1'b0;
-      if (exit_in && !had_commit_in) begin
+      if (!had_commit_in) begin
         // saiu sem nenhum commit: guarda o maior K que caberia nesta contagem
         e.kcap = '0;
-        for (int k = 0; k < KMAX; k++) if ((iters_in >> (k + 1)) != '0) e.kcap = KW'(k);
-        if (!trained_in || iters_in < 16'd2 || (26'(body_len_in) << e.kcap) < 26'(MIN_LEN)) e.score = 3'd2;
-        w = 1'b1;
+        for (int k = 0; k < KMAX; k++) if ((trip_in >> (k + 1)) != '0) e.kcap = KW'(k);
+        // curto demais: a vez é do laço de fora
+        if ((26'(body_len_in) << e.kcap) < 26'(MIN_LEN / 2) || (!trained_in && !e.tconf)) e.bal = -7'sd2;
       end
-      if (reject_in) begin e.score = 3'd0; w = 1'b1; end
-      if (decide) begin
-        if (loses) e.score = 3'd1;
-        else begin e.score = up(e.score, 3'd2); e.paid = 1'b1; end
-        w = 1'b1;
-        par_c <= '0; par_i <= '0; n_ep <= '0; ser_c <= '0; ser_i <= '0;
+      w = 1'b1;
+    end
+    if (reject_in) begin e.bal = -7'sd4; w = 1'b1; end
+    if (commit_in && s_early_in && 24'(s_count_in) < (h_count_in >> 1) && k_log != '0 && (chunk >> 1) >= 26'(MIN_LEN)) begin
+      e.kcap = k_log - 1'b1; w = 1'b1;
+    end
+    if (squash_in && cause_in == SQ_SYNC && sync_body_in) begin e = punish(e); w = 1'b1; end
+  end
+  always_comb begin
+    logic signed [7:0] n;
+    g = look(tab[idx(g_head)], g_head);
+    n = 8'(g.bal) + 8'(g3_d);
+    if (g.n_ep != '0) g.n_ep = g.n_ep - 1'b1;
+    lost = 1'b0;
+    if (g.bal[6]) ;                                     // já rejeitado por outro motivo
+    else if (n < 0 || (g_mem && g.bal <= 7'(BUDGET))) begin   // conflito em laço nunca provado: basta um
+      g = punish(g); lost = 1'b1;
+    end
+    else begin
+      g.bal = (n > 8'sd63) ? 7'sd63 : 7'(n);
+      if (n > 8'sd16) g.fails = '0;
+    end
+  end
+  addr_t         wa;
+  logic [HW-1:0] wi;
+  logic          ww;
+  assign wa = w ? head_in : g_head;
+  assign wi = idx(wa);
+  assign ww = way(tab[wi], mru[wi], wa);
+  assign unprofitable_out = g3_v && !w && lost;
+  assign rejected_out     = c.bal[6];
+  assign cand_proven_out  = c.bal > 7'(BUDGET);
+
+  always_ff @(posedge clk or posedge rst) begin
+    if (rst) begin
+      for (int i = 0; i < SETS; i++) tab[i] <= '0;
+      mru <= '0; hold <= '0; hold_n <= '0;
+      ser_c <= '0; ser_i <= '0; skip <= 11'd64; age <= '0; par_c <= '0;
+      g1_v <= 1'b0; g2_v <= 1'b0; g3_v <= 1'b0; g_sq <= 1'b0; g_soft <= 1'b0; g_mem <= 1'b0; g_head <= '0; g1_i <= '0; g1_c <= '0; g2_c <= '0; g1_cpi <= '0; g2_w <= '0; g3_d <= '0;
+    end else begin
+      ent_t a;
+      age <= age + 1'b1;
+      a = tab[age[AGE_BITS+1 +: HW]][age[AGE_BITS]];
+      if (&age[AGE_BITS-1:0] && a.v && a.bal[6]) begin
+        a.bal = a.bal + 7'sd1;
+        if (!a.bal[6]) begin a.kcap = KW'(KMAX); end
+        tab[age[AGE_BITS+1 +: HW]][age[AGE_BITS]] <= a;
       end
-      if (commit_in) begin
-        e.score = (s_count_in >= 16'(MIN_LEN / 2)) ? up(e.score, 3'd1) : dn(e.score, 3'd1);
-        if (s_early_in && 24'(s_count_in) < (h_count_in >> 1) && k_log_out != '0 && (chunk_out >> 1) >= 26'(MIN_LEN))
-          e.kcap = k_log_out - 1'b1;
-        w = 1'b1;
+
+      if (sample || new_loop_in || commit_in || squash_in) begin
+        ser_c <= '0; ser_i <= '0;
+        if (squash_in)                          skip <= 11'(SETTLE) + ((s_count_in > 16'd1024) ? 11'd1024 : 11'(s_count_in));
+        else if (commit_in)                     skip <= 11'(SETTLE);
+        else if (new_loop_in && skip < 11'd64)  skip <= 11'd64;
       end
-      if (squash_in) begin
-        case (cause_in)
-          SQ_MEM, SQ_REG, SQ_EXC: begin e.score = dn(e.score, 3'd2); w = 1'b1; end
-          // fora do corpo: o laço acabou por um desvio do meio e a sincronização veio depois
-          SQ_SYNC:                begin e.score = sync_body_in ? 3'd0 : dn(e.score, 3'd1); w = 1'b1; end
-          SQ_EXIT: if (timeout_in) begin e.score = dn(e.score, 3'd2); w = 1'b1; end
-          default: ;                        // interrupção e warm não dizem nada sobre o laço
-        endcase
+      else if (serial_cyc_in && cand_v_in && skip != '0) skip <= (skip > 11'(popc(h_ret_in))) ? skip - 11'(popc(h_ret_in)) : 11'd0;
+      else if (serial_cyc_in && cand_v_in) begin
+        if (!(&ser_c)) ser_c <= ser_c + 1'b1;
+        ser_i <= ser_i + 7'(popc(h_ret_in));
       end
-      // contagem do lucro um ciclo depois do evento
-      ev_q <= (commit_in || squash_in) && !new_loop_in;
-      hn_q <= 20'(h_count_in);
-      sn_q <= commit_in ? 20'(s_count_in) : 20'd0;
-      if (ev_q) begin
-        par_i <= par_i + hn_q + sn_q;
-        if (!(&n_ep)) n_ep <= n_ep + 1'b1;
+
+      // um laço com pré-rolagem é aposta à parte: a rejeição dele não adia os outros
+      if (unprofitable_out && !pre_in) begin
+        hold <= {3'd0, {HOLD_BITS{1'b1}}} << hold_n;
+        if (!(&hold_n)) hold_n <= hold_n + 1'b1;
+      end else begin
+        if (hold != '0) hold <= hold - 1'b1;
+        if (g3_v && !w && g3_d > 7'sd1) hold_n <= '0;
       end
-      if (w) tab[idx(head_in)] <= e;
-      if (new_loop_in) begin par_c <= '0; par_i <= '0; n_ep <= '0; ser_c <= '0; ser_i <= '0; end
+
+      // ganho: multiplica, subtrai, atualiza a entrada
+      if (commit_in || squash_in) par_c <= 20'(epoch_cyc_in);
+      else if (epoch_start_in && !epoch_cyc_in) par_c <= '0;
+      else if (epoch_cyc_in && !(&par_c)) par_c <= par_c + 1'b1;
+      g1_v <= commit_in || squash_in;
+      if (commit_in || squash_in) begin
+        g_sq   <= squash_in;
+        g_mem  <= squash_in && cause_in == SQ_MEM;
+        // não condenam o laço: 1ª época (o outro núcleo está frio) e saída antes de se conhecer o total de voltas
+        g_soft <= (commit_in && c.bal == 7'(BUDGET)) || (squash_in && cause_in == SQ_EXIT && !timeout_in && TRIP && !c.tconf);
+      end
+      if (commit_in || squash_in) begin
+        g_head <= head_in; g1_cpi <= c.cpi; g1_c <= par_c;
+        g1_i   <= 20'(h_count_in) + (commit_in ? 20'(s_count_in) : 20'd0);
+      end
+      g2_v <= g1_v; g2_w <= 30'(g1_i) * 30'(g1_cpi); g2_c <= g1_c;
+      if (g2_v) begin
+        g3_v <= 1'b1;
+        g3_d <= ((g_soft && g_diff < 0) || (g_sq && g_diff >= 0)) ? -7'sd1 :      // squash nunca é ganho
+                (g_diff >= 25'sd512) ? 7'sd16 : (g_diff < -25'sd512) ? -7'sd16 : 7'(g_diff >>> 5);
+      end else if (!w) g3_v <= 1'b0;
+
+      if (w || g3_v) begin
+        tab[wi][ww] <= w ? e : g;
+        mru[wi]     <= ww;
+      end
     end
   end
 

@@ -20,13 +20,14 @@ OUT  = ROOT + "/build/syn"
 ap = argparse.ArgumentParser(); ap.add_argument("cmd"); ap.add_argument("--only"); ap.add_argument("--clk", type=float, default=2.0)
 ap.add_argument("-j", type=int, default=6); a = ap.parse_args()
 
-STU = "context_manager fork_controller live_in_table loop_detector memory_tracker perf_counters profit_predictor store_buffer".split()
+STU = "context_manager fork_controller live_in_table loop_detector memory_tracker perf_counters profit_predictor store_buffer engine".split()
 IQ  = {"iqi": dict(N=32, NP=3, IS_MEM=0), "iqm": dict(N=24, NP=1, IS_MEM=1), "iqf": dict(N=16, NP=1, IS_MEM=0)}
 # módulo -> (arquivo, módulo, parâmetros, caixas-pretas)
 CORE_BOX = ["supernova_" + m for m in "fetch lsu iq rename fpu csr".split()]
 def plan():
     P = {"stu_" + m: ("v", "stu_" + m, {}, []) for m in STU}
-    P["stu_top"] = ("v", "stu_top", {}, ["stu_" + m for m in STU])
+    P["stu_engine"] = ("v", "stu_engine", {}, ["stu_" + m for m in STU if m not in ("engine", "store_buffer")])
+    P["stu_top"] = ("v", "stu_top", {}, ["stu_engine", "stu_store_buffer"])
     for pre, d in (("", "v"), ("o:", "o")):
         P[pre + "core"] = (d, "supernova_core", {}, CORE_BOX)
         P[pre + "lsu"] = (d, "supernova_lsu", {}, []); P[pre + "rename"] = (d, "supernova_rename", {}, [])

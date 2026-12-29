@@ -11,11 +11,20 @@
  * violação: o worker leu o valor antigo. Bytes escritos antes pelo próprio
  * worker não contam (renomeação de memória). A máscara por byte evita falso
  * compartilhamento na fronteira entre os blocos de iterações.
+ *
+ * GRAN > 1 guarda um bit a cada GRAN bytes: leitura e escrita do mestre marcam todo
+ * grupo que tocam; escrita do worker só marca grupos inteiros (um store parcial não
+ * esconde a leitura dos bytes vizinhos). Erra só para o lado do squash.
+ *
+ * OWN_W = 0: sem máscara de escrita. Serve quando quem informa o load já tira dele os
+ * bytes que vieram dos stores do próprio worker (stu_l1_buffer sabe byte a byte).
  */
 module stu_memory_tracker #(
   parameter int DEPTH = 64,
   parameter int SOFT  = 40,
-  parameter int HARD  = 56
+  parameter int HARD  = 56,
+  parameter int GRAN  = 1,
+  parameter bit OWN_W = 1'b1
 )(
   input  wire               clk,
   input  wire               rst,
@@ -37,10 +46,18 @@ module stu_memory_tracker #(
   output logic              violation_out
 );
   localparam int IW = $clog2(DEPTH);
+  localparam int MW = 64 / GRAN;
+  typedef logic [MW-1:0] gmask_t;
+  function automatic gmask_t any(input logic [63:0] b);
+    for (int g = 0; g < MW; g++) any[g] = |b[g*GRAN +: GRAN];
+  endfunction
+  function automatic gmask_t full(input logic [63:0] b);
+    for (int g = 0; g < MW; g++) full[g] = &b[g*GRAN +: GRAN];
+  endfunction
 
   stu_pkg::line_t    tag   [DEPTH];
-  logic [63:0]       rmask [DEPTH];
-  logic [63:0]       wmask [DEPTH];
+  gmask_t            rmask [DEPTH];
+  gmask_t            wmask [DEPTH];
   logic [DEPTH-1:0]  used;
   logic [IW:0]       count;
 
@@ -48,10 +65,10 @@ module stu_memory_tracker #(
   // comparação já enxerga toda leitura feita até o ciclo da escrita, inclusive.
   logic           l_v, t_v;
   stu_pkg::line_t l_line, t_line;
-  logic [63:0]    l_mask, t_mask;
+  gmask_t         l_mask, t_mask;
   logic           s1_v, s2_v;
   stu_pkg::line_t s1_line, s2_line;
-  logic [63:0]    s1_mask, s2_mask;
+  gmask_t         s1_mask, s2_mask;
 
   logic          l_hit, t_hit, same, l_new, t_new;
   logic [IW-1:0] l_hit_i, t_hit_i, l_i, t_i;
@@ -98,9 +115,9 @@ module stu_memory_tracker #(
       s1_v <= 1'b0; s2_v <= 1'b0;
       s1_line <= '0; s2_line <= '0; s1_mask <= '0; s2_mask <= '0;
     end else begin
-      l_v <= ld_valid_in && active_in; l_line <= ld_line_in; l_mask <= ld_mask_in;
-      t_v <= st_valid_in && active_in; t_line <= st_line_in; t_mask <= st_mask_in;
-      s1_v <= m_valid_in; s1_line <= m_line_in; s1_mask <= m_mask_in;
+      l_v <= ld_valid_in && active_in; l_line <= ld_line_in; l_mask <= any(ld_mask_in);
+      t_v <= OWN_W && st_valid_in && active_in; t_line <= st_line_in; t_mask <= full(st_mask_in);
+      s1_v <= m_valid_in; s1_line <= m_line_in; s1_mask <= any(m_mask_in);
       s2_v <= s1_v;       s2_line <= s1_line;   s2_mask <= s1_mask;
       if (clear_in) begin
         used <= '0; count <= '0; l_v <= 1'b0; t_v <= 1'b0; s1_v <= 1'b0; s2_v <= 1'b0;
@@ -114,15 +131,15 @@ module stu_memory_tracker #(
 
   for (genvar e = 0; e < DEPTH; e++) begin : g_ent
     logic        t_we, l_we;
-    logic [63:0] r0, w0;
+    gmask_t      r0, w0;
     assign t_we = active_in && !overflow && t_v && t_i == IW'(e);
     assign l_we = active_in && !overflow && l_v && l_i == IW'(e);
-    assign r0   = used[e] ? rmask[e] : 64'd0;
-    assign w0   = (used[e] ? wmask[e] : 64'd0) | (t_we ? t_mask : 64'd0);
+    assign r0   = used[e] ? rmask[e] : '0;
+    assign w0   = !OWN_W ? '0 : (used[e] ? wmask[e] : '0) | (t_we ? t_mask : '0);
     always_ff @(posedge clk) if ((t_we || l_we) && !used[e]) tag[e] <= t_we ? t_line : l_line;
     always_ff @(posedge clk) if (t_we || l_we) begin
       wmask[e] <= w0;
-      rmask[e] <= r0 | (l_we ? (l_mask & ~w0) : 64'd0);
+      rmask[e] <= r0 | (l_we ? (l_mask & ~w0) : '0);
     end
   end
 

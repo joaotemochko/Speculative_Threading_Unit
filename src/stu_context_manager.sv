@@ -12,6 +12,8 @@
  *           No fork escreve no especulativo:
  *             Stride -> F + K*stride;  Reduction -> identidade;  Invariant -> F.
  *           Junção e novo fork cabem na mesma passada.
+ *   SNAP    fim da pré-rolagem: guarda, para o VERIFY, os Stride e Opaque com que o
+ *             especulativo vai começar e zera os acumuladores. O head segue rodando.
  * Só trafega o que saiu de sincronia: um Invariant é enviado uma vez por entrada
  * no laço. Com compose_en=0 copia o banco inteiro (ablação do README).
  */
@@ -23,9 +25,10 @@ module stu_context_manager (
   input  stu_pkg::commit_tap_t [stu_pkg::TW-1:0] s_tap_in,
 
   input  wire                        bank_clr_in,              // banco especulativo recém-criado
-  input  wire                        verify_start_in, copy_start_in,
+  input  wire                        verify_start_in, copy_start_in, snap_start_in,
+  input  wire                        pre_in,                   // o próximo fork / a época atual tem pré-rolagem
   input  wire                        copy_join_in, copy_fork_in,
-  input  wire  [stu_pkg::KW-1:0]     k_log_in,
+  input  wire  [stu_pkg::NW-1:0]     k_in,                     // iterações do head na próxima época
   output logic                       busy_out, verify_ok_out,
   output logic [63:0]                desync_out,
   output logic [1:0]                 sent_out, merged_out,     // contagem por ciclo
@@ -35,7 +38,7 @@ module stu_context_manager (
   input  stu_pkg::stride_t    [31:0] stride_in,
   input  stu_pkg::reg_class_t [63:0] ep_class_in,              // da época que termina
   input  stu_pkg::red_op_t    [31:0] ep_op_in,
-  input  wire  [63:0]                written_in,
+  input  wire  [63:0]                written_in, exposed_in,
 
   output stu_pkg::ridx_t [1:0]       rf_ra_out,
   input  stu_pkg::reg_t  [1:0]       h_rd_in, s_rd_in,
@@ -47,19 +50,21 @@ module stu_context_manager (
 
   reg_t        pred [32];
   logic [63:0] desync, todo, todo_n;
-  logic        is_verify, is_join, is_fork;
+  logic        is_verify, is_join, is_fork, is_snap;
+  logic  [1:0] p_we;                          // valor inicial a conferir
   assign desync_out = desync;
 
   for (genvar r = 0; r < 32; r++) begin : g_pred
     logic [1:0] we;
-    assign we = {s_we_out[1] && rf_wa_out[1] == 6'(r), s_we_out[0] && rf_wa_out[0] == 6'(r)};
+    assign we = {p_we[1] && rf_wa_out[1] == 6'(r), p_we[0] && rf_wa_out[0] == 6'(r)};
     always_ff @(posedge clk) if (|we) pred[r] <= we[1] ? s_wd_out[1] : s_wd_out[0];
   end
 
-  logic [63:0] send, stride_set;
+  logic [63:0] send, stride_set, snap_set;
   always_comb
     for (int r = 0; r < 64; r++) begin
-      stride_set[r] = (ep_class_in[r] == CLS_STRIDE);
+      stride_set[r] = (ep_class_in[r] == CLS_STRIDE) || (pre_in && r < 32 && ep_class_in[r] == CLS_OPAQUE && exposed_in[r]);
+      snap_set[r]   = (r < 32) && (ep_class_in[r] == CLS_STRIDE || ep_class_in[r] == CLS_OPAQUE || ep_class_in[r] == CLS_REDUCTION);
       case (class_in[r])
         CLS_INVARIANT:           send[r] = desync[r];
         CLS_STRIDE, CLS_OPAQUE:  send[r] = desync[r] || (r < 32 && stride_in[r[4:0]] != '0);
@@ -87,27 +92,31 @@ module stu_context_manager (
   ridx_t [1:0] q_r;
   reg_t  [1:0] q_h, q_s, fin, nxt;
   // 4 estágios: escolha (p) -> leitura (q) -> valor final e parcela do stride (w) -> soma e escrita
-  logic  [1:0] w_v, w_hwe;
+  logic  [1:0] w_v, w_hwe, w_red;
   ridx_t [1:0] w_r;
   reg_t  [1:0] w_fin, w_base, w_inc, base, inc;
   always_ff @(posedge clk or posedge rst)
     if (rst) begin
-      w_v <= '0; w_hwe <= '0; w_r <= '0; w_fin <= '0; w_base <= '0; w_inc <= '0;
+      w_v <= '0; w_hwe <= '0; w_red <= '0; w_r <= '0; w_fin <= '0; w_base <= '0; w_inc <= '0;
     end else begin
       w_r <= q_r; w_fin <= fin; w_base <= base; w_inc <= inc;
       for (int p = 0; p < 2; p++) begin
         w_v[p]   <= q_v[p] && !is_verify;
+        w_red[p] <= (ep_class_in[q_r[p]] == CLS_REDUCTION);
         w_hwe[p] <= q_v[p] && !is_verify && is_join && written_in[q_r[p]];
       end
     end
   for (genvar p = 0; p < 2; p++) begin : g_w
     assign nxt[p] = w_base[p] + w_inc[p];
   end
+  logic signed [1:0][SW+NW:0] prod;           // K * stride
+  always_comb for (int p = 0; p < 2; p++) prod[p] = $signed(stride_in[q_r[p][4:0]]) * $signed({1'b0, k_in});
   assign rf_wa_out = w_r;
   assign h_wd_out  = w_fin;
   assign s_wd_out  = nxt;
   assign h_we_out  = w_hwe;
-  assign s_we_out  = w_v;
+  assign s_we_out  = is_snap ? (w_v & w_red) : w_v;
+  assign p_we      = w_v;
   assign busy_out  = (todo != '0) || (p_v != '0) || (q_v != '0) || (w_v != '0);
 
   always_comb
@@ -128,35 +137,40 @@ module stu_context_manager (
       base[p] = fin[p]; inc[p] = '0;
       if (is_fork) begin
         case (class_in[q_r[p]])
-          CLS_STRIDE, CLS_OPAQUE: if (xr) inc[p] = {{(REG_WIDTH-SW){stride_in[i][SW-1]}}, stride_in[i]} << k_log_in;
+          CLS_STRIDE, CLS_OPAQUE: if (xr && !(pre_in && class_in[q_r[p]] == CLS_OPAQUE)) inc[p] = {{(REG_WIDTH-SW-NW-1){prod[p][SW+NW]}}, prod[p]};
           CLS_REDUCTION:          base[p] = red_identity(op_in[i]);
           default: ;
         endcase
         sent_out[p] = q_v[p] && !is_verify && (!compose_en_in || class_in[q_r[p]] == CLS_INVARIANT ||
                                                class_in[q_r[p]] == CLS_STRIDE || class_in[q_r[p]] == CLS_OPAQUE);
       end
+      if (is_snap) base[p] = (ep_class_in[q_r[p]] == CLS_REDUCTION) ? red_identity(ep_op_in[i]) : q_s[p];
       bad[p]      = q_v[p] && is_verify && (q_h[p] != pred[i]);
     end
 
   always_ff @(posedge clk or posedge rst) begin
     if (rst) begin
       desync <= {{63{1'b1}}, 1'b0}; todo <= '0;
-      is_verify <= 1'b0; is_join <= 1'b0; is_fork <= 1'b0;
+      is_verify <= 1'b0; is_join <= 1'b0; is_fork <= 1'b0; is_snap <= 1'b0;
       p_v <= '0; p_r <= '0; q_v <= '0; q_r <= '0; q_h <= '0; q_s <= '0; verify_ok_out <= 1'b0;
     end else begin
       p_v <= pick_v; p_r <= pick; q_v <= p_v; q_r <= p_r; q_h <= h_rd_in; q_s <= s_rd_in;
       todo <= todo_n;
       if (|bad) verify_ok_out <= 1'b0;
       if (verify_start_in) begin
-        is_verify <= 1'b1; verify_ok_out <= 1'b1; todo <= stride_set;
+        is_verify <= 1'b1; is_snap <= 1'b0; verify_ok_out <= 1'b1; todo <= stride_set;
       end
       if (copy_start_in) begin
-        is_verify <= 1'b0; is_join <= copy_join_in; is_fork <= copy_fork_in;
+        is_verify <= 1'b0; is_snap <= 1'b0; is_join <= copy_join_in; is_fork <= copy_fork_in;
         todo <= (copy_join_in ? written_in : 64'd0) | (copy_fork_in ? send : 64'd0);
+      end
+      if (snap_start_in) begin
+        is_verify <= 1'b0; is_snap <= 1'b1; is_join <= 1'b0; is_fork <= 1'b0;
+        todo <= snap_set;
       end
       for (int p = 0; p < 2; p++)
         if (s_we_out[p]) begin
-          desync[w_r[p]] <= (nxt[p] != w_fin[p]);
+          desync[w_r[p]] <= is_snap || (nxt[p] != w_fin[p]);
         end
       for (int s = 0; s < TW; s++) begin
         if (h_tap_in[s].valid && h_tap_in[s].rd_en) desync[{h_tap_in[s].rd_fp, h_tap_in[s].rd}] <= 1'b1;

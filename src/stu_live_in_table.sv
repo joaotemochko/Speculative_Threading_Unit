@@ -17,8 +17,16 @@
  * Conferência: a classe pode estar errada, então nada depende dela para a
  * correção. Ler no especulativo um valor que não foi enviado, usar um acumulador
  * fora de 'r = r op x' ou escrever um Invariant no head é desvio -> squash.
+ *
+ * Pré-rolagem: um Opaque pode ser refeito rodando antes as W últimas iterações do head,
+ * se o valor dele no fim delas não depende do que os opacos valiam no começo (ex.: o
+ * a[i-1] que o compilador guarda em registrador). 'tnt' segue essa dependência no head e
+ * mede W (1 a 3). Só vale para janela deslizante, opaco reescrito em toda iteração: os
+ * escritos só em alguns caminhos são estado de laço irregular, que não compensa tentar. É só previsão: o valor refeito é conferido com o do head na junção.
  */
-module stu_live_in_table (
+module stu_live_in_table #(
+  parameter bit PRE = 1'b1
+)(
   input  wire                        clk,
   input  wire                        rst,
   input  wire                        compose_en_in,   // 0 = sem reduções (ablação)
@@ -35,11 +43,17 @@ module stu_live_in_table (
   output stu_pkg::red_op_t    [31:0] op_out,
   output stu_pkg::stride_t    [31:0] stride_out,
   output logic                       opaque_out,      // há registrador opaco
+  input  wire                        trained_in,
+  output logic                       pre_ok_out, pre_no_out,   // os opacos se refazem / não se refazem
+  output logic [1:0]                 pre_w_out,       // em W iterações
 
   // época
   input  wire                        epoch_start_in, active_in,
+  input  wire                        pre_in,          // época com pré-rolagem
+  input  wire                        s_start_in,      // fim da pré-rolagem: o especulativo começa de verdade
   input  wire  [63:0]                desync_in,       // banco especulativo difere do head
   output logic [63:0]                written_out,     // escritos pelo especulativo
+  output logic [63:0]                exposed_out,     // lidos por ele antes de escritos
   output stu_pkg::reg_class_t [63:0] ep_class_out,
   output stu_pkg::red_op_t    [31:0] ep_op_out,
   output logic                       deviation_out
@@ -76,10 +90,10 @@ module stu_live_in_table (
   // o aprendizado trabalha um ciclo depois do detector de laços
   commit_tap_t [TW-1:0] l_tap;
   logic [TW-1:0]        l_end, l_learn;
-  logic                 l_new;
+  logic                 l_new, l_good, l_trained;
   always_ff @(posedge clk or posedge rst) begin
-    if (rst) begin l_tap <= '0; l_end <= '0; l_learn <= '0; l_new <= 1'b0; end
-    else begin l_tap <= h_tap_in; l_end <= iter_end_in; l_learn <= learn_in; l_new <= new_loop_in; end
+    if (rst) begin l_tap <= '0; l_end <= '0; l_learn <= '0; l_new <= 1'b0; l_good <= 1'b0; l_trained <= 1'b0; end
+    else begin l_good <= iter_good_in; l_trained <= trained_in; l_tap <= h_tap_in; l_end <= iter_end_in; l_learn <= learn_in; l_new <= new_loop_in; end
   end
 
   always_ff @(posedge clk or posedge rst) begin
@@ -126,6 +140,46 @@ module stu_live_in_table (
       end
       wr <= v_wr; exp <= v_exp; other <= v_oth; redexp <= v_rx; it_wr <= i_wr; it_acc <= i_acc; op <= v_op;
     end
+  end
+
+  // Pré-rolagem: quantas iterações limpam a dependência dos opacos
+  if (PRE) begin : g_pre
+    logic [63:0] tnt, opq, iw;             // iw: escritos na iteração
+    logic [1:0]  n, w, ok;
+    logic        no;
+    always_comb for (int r = 0; r < 64; r++) opq[r] = (class_out[r] == CLS_OPAQUE);
+    assign pre_ok_out = ok[1] && !no && (opq[63:32] == '0);
+    assign pre_no_out = no || (opq[63:32] != '0);
+    assign pre_w_out  = w;
+    always_ff @(posedge clk or posedge rst)
+      if (rst) begin tnt <= '0; iw <= '0; n <= '0; w <= 2'd1; ok <= '0; no <= 1'b0; end
+      else begin
+        logic [63:0] v, i;
+        v = tnt; i = iw;
+        for (int s = 0; s < TW; s++) begin
+          commit_tap_t t; logic x;
+          t = l_tap[s];
+          x = (t.rs1_en && v[{t.rs1_fp, t.rs1}]) || (t.rs2_en && v[{t.rs2_fp, t.rs2}]) || (t.rs3_en && v[{1'b1, t.rs3}]);
+          if (l_learn[s] && t.rd_en) begin v[{t.rd_fp, t.rd}] = x; i[{t.rd_fp, t.rd}] = 1'b1; end
+          if (l_end[s]) begin
+            n <= '0;
+            if (l_new) begin w <= 2'd1; ok <= '0; no <= 1'b0; end
+            else if (l_good && l_trained) begin
+              if ((opq & ~i) != '0) no <= 1'b1;
+              else if ((v & opq) == '0) begin
+                if (!ok[1]) ok <= ok + 1'b1;
+                if (n + 2'd1 > w) w <= n + 2'd1;
+              end else if (n == 2'd2) no <= no || !ok[1];
+              else n <= n + 1'b1;
+            end
+            if (l_new || !l_good || !l_trained || (v & opq) == '0 || n == 2'd2) v = opq;
+            i = '0;
+          end
+        end
+        tnt <= v; iw <= i;
+      end
+  end else begin : g_nopre
+    assign pre_ok_out = 1'b0; assign pre_no_out = 1'b1; assign pre_w_out = 2'd1;
   end
 
   // Strides, no mesmo ciclo das outras classes. Há no máximo uma fronteira por
@@ -189,6 +243,7 @@ module stu_live_in_table (
   assign ep_class_out = ec;
   assign ep_op_out    = eo;
   assign written_out  = s_wr;
+  assign exposed_out  = s_exp;
 
   always_comb begin
     s_wr_n = s_wr; s_exp_n = s_exp; h_wr_n = h_wr; dev_n = dev;
@@ -219,9 +274,10 @@ module stu_live_in_table (
       end
   end
 
+  // conferidos por valor na junção
   logic [63:0] is_stride;
-  always_comb for (int r = 0; r < 64; r++) is_stride[r] = (ec[r] == CLS_STRIDE);
-  // rede de segurança: valor inicial lido e depois mudado pelo head sem ser stride
+  always_comb for (int r = 0; r < 64; r++) is_stride[r] = (ec[r] == CLS_STRIDE) || (pre_in && ec[r] == CLS_OPAQUE);
+  // rede de segurança: valor inicial lido e depois mudado pelo head sem essa conferência
   assign deviation_out = dev || |(s_exp & h_wr & ~is_stride);
 
   always_ff @(posedge clk or posedge rst) begin
@@ -234,6 +290,12 @@ module stu_live_in_table (
                     (class_out[r] == CLS_NONE && !desync_in[r]);
     end else if (active_in) begin
       s_wr <= s_wr_n; s_exp <= s_exp_n; h_wr <= h_wr_n; dev <= dev_n;
+      if (s_start_in) begin             // vale o que está no banco agora, não o que foi enviado
+        s_wr <= '0; s_exp <= '0;
+        for (int r = 0; r < 64; r++)
+          avail[r] <= (ec[r] == CLS_STRIDE) || (ec[r] == CLS_OPAQUE) ||
+                      ((ec[r] == CLS_INVARIANT || ec[r] == CLS_NONE) && !desync_in[r]);
+      end
     end
   end
 

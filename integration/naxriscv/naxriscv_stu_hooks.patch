@@ -1,0 +1,894 @@
+diff --git a/src/main/scala/naxriscv/execute/CsrAccessPlugin.scala b/src/main/scala/naxriscv/execute/CsrAccessPlugin.scala
+index 1acd95c..a2afed3 100644
+--- a/src/main/scala/naxriscv/execute/CsrAccessPlugin.scala
++++ b/src/main/scala/naxriscv/execute/CsrAccessPlugin.scala
+@@ -175,7 +175,7 @@ class CsrAccessPlugin(val euId: String)(var writebackAt: Int) extends ExecutionU
+ 
+ 
+ 
+-        val onDecodeDo = isValid && SEL
++        val onDecodeDo = isValid && SEL && !getServiceOption[naxriscv.stu.StuPlugin].map(_.state.spec : Bool).getOrElse(False)
+         val priorities = spec.collect{ case e : CsrOnDecode  => e.priority }.distinct.sorted
+         for(priority <- priorities) {
+           for ((csrFilter, elements) <- grouped) {
+diff --git a/src/main/scala/naxriscv/execute/EnvCallPlugin.scala b/src/main/scala/naxriscv/execute/EnvCallPlugin.scala
+index fb5a37a..c0df597 100644
+--- a/src/main/scala/naxriscv/execute/EnvCallPlugin.scala
++++ b/src/main/scala/naxriscv/execute/EnvCallPlugin.scala
+@@ -142,7 +142,7 @@ class EnvCallPlugin(val euId : String)(var rescheduleAt : Int = 0) extends Plugi
+       val vmaInv, fetchInv, flushData = Reg(Bool())
+ 
+       IDLE whenIsActive{
+-        when(isValid) {
++        when(isValid && !getServiceOption[naxriscv.stu.StuPlugin].map(_.state.spec : Bool).getOrElse(False)) {
+           vmaInv := FENCE_VMA
+           fetchInv := FENCE_I
+           flushData := FLUSH_DATA
+diff --git a/src/main/scala/naxriscv/execute/fpu/FpuWriteback.scala b/src/main/scala/naxriscv/execute/fpu/FpuWriteback.scala
+index 071e08c..88c85be 100644
+--- a/src/main/scala/naxriscv/execute/fpu/FpuWriteback.scala
++++ b/src/main/scala/naxriscv/execute/fpu/FpuWriteback.scala
+@@ -214,13 +214,22 @@ class FpuWriteback() extends Plugin  with WakeRobService with WakeRegFileService
+       val masks = for (i <- 0 until COMMIT_COUNT) yield (intFlags(i).asBits.andMask(intEnable(i)) | floatFlags(i).asBits.andMask(floatEnable(i))).andMask(event.mask(i))
+       val aggregated = masks.reduce(_ | _).as(FpuFlags())
+ 
++      // STU: o worker não toca nos próprios CSRs; as flags vão para o head no commit da época
++      val stu = getServiceOption[naxriscv.stu.StuPlugin].map(p => new Area {
++        val st = p.state.get
++        st.bus.fflags := aggregated.asBits.andMask(st.spec)
++        when(st.spec){ aggregated.assignFromBits(B(0, 5 bits)) }
++        val f = st.bus.c_fflags.as(FpuFlags())
++        for((r, s) <- List(flags.NX -> f.NX, flags.UF -> f.UF, flags.OF -> f.OF, flags.DZ -> f.DZ, flags.NV -> f.NV)) r setWhen(s)
++        when(st.bus.c_fp_dirty){ getService[PrivilegedService].setFpDirty() }
++      })
+       flags.NX setWhen (aggregated.NX)
+       flags.UF setWhen (aggregated.UF)
+       flags.OF setWhen (aggregated.OF)
+       flags.DZ setWhen (aggregated.DZ)
+       flags.NV setWhen (aggregated.NV)
+ 
+-      when((B(fpDirty) & event.mask).orR) {
++      when((B(fpDirty) & event.mask).orR && !getServiceOption[naxriscv.stu.StuPlugin].map(_.state.spec : Bool).getOrElse(False)) {
+         getService[PrivilegedService].setFpDirty()
+       }
+     }
+diff --git a/src/main/scala/naxriscv/frontend/DecoderPlugin.scala b/src/main/scala/naxriscv/frontend/DecoderPlugin.scala
+index 30d16e3..c3ed882 100644
+--- a/src/main/scala/naxriscv/frontend/DecoderPlugin.scala
++++ b/src/main/scala/naxriscv/frontend/DecoderPlugin.scala
+@@ -318,6 +318,11 @@ class DecoderPlugin(val xlen : Int) extends Plugin with DecoderService with Lock
+ 
+       val pipelineEmpty = !frontend.isBusyAfterDecode() && commit.isRobEmpty
+       val doIt = trigged && pipelineEmpty
++      // STU: falha de busca/instrução ilegal no worker não vira trap, encerra a época
++      val stu = getServiceOption[naxriscv.stu.StuPlugin].map(p => new Area {
++        p.state.decodeTrap setWhen(trigged && pipelineEmpty)
++        doIt.clearWhen(p.state.spec)
++      })
+       val doItAgain = RegNext(doIt) init(False) //As the fetch stage isn't halted durring the first doit, we clean up a eventualy fetch stage(1)
+ 
+       flushIt(doIt || doItAgain)
+diff --git a/src/main/scala/naxriscv/frontend/FrontendPlugin.scala b/src/main/scala/naxriscv/frontend/FrontendPlugin.scala
+index b05e47d..a9e612f 100644
+--- a/src/main/scala/naxriscv/frontend/FrontendPlugin.scala
++++ b/src/main/scala/naxriscv/frontend/FrontendPlugin.scala
+@@ -65,6 +65,7 @@ class FrontendPlugin() extends Plugin with LockedImpl{
+     val commit = getService[CommitService]
+     pipeline.dispatch.flushIt(commit.reschedulingPort(onCommit = false).valid)
+     pipeline.allocated.haltIt(commit.hasPendingRescheduling())
++    getServiceOption[naxriscv.stu.StuPlugin].foreach(p => pipeline.allocated.haltIt(p.state.frozen))
+ 
+     lock.await()
+     pipeline.isBusy := (pipeline.stagesSet - pipeline.aligned).map(_.isValid).toList.orR
+diff --git a/src/main/scala/naxriscv/frontend/RfAllocationPlugin.scala b/src/main/scala/naxriscv/frontend/RfAllocationPlugin.scala
+index e7e1497..e2e3933 100644
+--- a/src/main/scala/naxriscv/frontend/RfAllocationPlugin.scala
++++ b/src/main/scala/naxriscv/frontend/RfAllocationPlugin.scala
+@@ -87,7 +87,7 @@ class RfAllocationPlugin(var rf : RegfileSpec,
+ 
+     val init = new Area {
+       assert(isPow2(entryCount))
+-      val counter = Reg(UInt(log2Up(entryCount*2) bits)) init (if(rf.x0AlwaysZero) 1 else rf.sizeArch)
++      val counter = Reg(UInt(log2Up(entryCount*2) bits)) init (if(rf.x0AlwaysZero && getServiceOption[naxriscv.stu.StuPlugin].isEmpty) 1 else rf.sizeArch)
+       val busy = !counter.msb
+       
+       when(busy) {
+diff --git a/src/main/scala/naxriscv/frontend/RfTranslationPlugin.scala b/src/main/scala/naxriscv/frontend/RfTranslationPlugin.scala
+index 968c00a..522f52c 100644
+--- a/src/main/scala/naxriscv/frontend/RfTranslationPlugin.scala
++++ b/src/main/scala/naxriscv/frontend/RfTranslationPlugin.scala
+@@ -37,12 +37,14 @@ class TranslatorWithRollback[T <: Data](payloadType : HardType[T],
+                                         depth : Int,
+                                         commitPorts : Int,
+                                         writePorts : Int,
+-                                        readPorts : Int) extends Component {
++                                        readPorts : Int,
++                                        commitReadPorts : Int = 0) extends Component {
+   val io = new Bundle {
+     val rollback = in Bool()
+     val writes = Vec.fill(writePorts)(slave(Flow(TranslatorUpdate(payloadType,depth))))
+     val commits = Vec.fill(commitPorts)(slave(Flow(TranslatorUpdate(payloadType,depth))))
+     val reads = Vec.fill(readPorts)(slave(TranslatorRead(payloadType,depth)))
++    val commitReads = Vec.fill(commitReadPorts)(slave(TranslatorRead(payloadType,depth)))   // STU: mapa efetivado
+   }
+ 
+   class UpdatedState(ports : Vec[Flow[TranslatorUpdate[T]]]) extends Area{
+@@ -64,6 +66,8 @@ class TranslatorWithRollback[T <: Data](payloadType : HardType[T],
+   val writes = new UpdatedState(io.writes)
+   val commits = new UpdatedState(io.commits)
+ 
++  for(p <- io.commitReads){ p.rsp.valid := p.cmd.valid; p.rsp.payload := commits.ram.readAsync(p.cmd.payload) }
++
+   val location = new Area{
+     val updated = Reg(Bits(depth bits))
+     val set = for(i <- 0 until depth) yield new Area{
+@@ -132,13 +136,25 @@ class RfTranslationPlugin(val spec : RegfileSpec) extends Plugin with InitCycles
+     import stage._
+ 
+     val entryCount = findService[RegfileService](_.rfSpec == spec).getPhysicalDepth
++    val stu = getServiceOption[naxriscv.stu.StuPlugin]
+     val impl = new TranslatorWithRollback(
+       payloadType = UInt(log2Up(entryCount) bits),
+       depth       = spec.sizeArch,
+       commitPorts = COMMIT_COUNT,
+       writePorts  = DISPATCH_COUNT,
+-      readPorts   = DISPATCH_COUNT*(decoder.rsCount(spec)+1)
++      readPorts   = DISPATCH_COUNT*(decoder.rsCount(spec)+1),
++      commitReadPorts = if(stu.isEmpty) 0 else 4
+     )
++    val stuMap = stu.map(p => new Area {
++      val st = p.state.get
++      val isInt = spec == naxriscv.riscv.IntRegFile
++      for(i <- 0 until 2){
++        impl.io.commitReads(i).cmd.valid := True;     impl.io.commitReads(i).cmd.payload := st.archRead(i).resized
++        impl.io.commitReads(2 + i).cmd.valid := True; impl.io.commitReads(2 + i).cmd.payload := st.archWrite(i).resized
++        (if(isInt) st.raInt else st.raFp)(i) := impl.io.commitReads(i).rsp.payload.resized
++        (if(isInt) st.waInt else st.waFp)(i) := impl.io.commitReads(2 + i).rsp.payload.resized
++      }
++    })
+ 
+     impl.io.rollback := getService[CommitService].reschedulingPort(onCommit = true).valid
+ 
+@@ -174,7 +190,7 @@ class RfTranslationPlugin(val spec : RegfileSpec) extends Plugin with InitCycles
+         val port = impl.io.commits(0)
+         port.valid := True
+         port.address := counter.resized
+-        port.data    := (if(spec.x0AlwaysZero) U(0) else counter.resized)
++        port.data    := (if(spec.x0AlwaysZero && stu.isEmpty) U(0) else counter.resized)   // com STU, um físico por registrador desde o reset
+ 
+         counter := counter + 1
+       }
+diff --git a/src/main/scala/naxriscv/lsu/DataCache.scala b/src/main/scala/naxriscv/lsu/DataCache.scala
+index 4de822a..e170c20 100644
+--- a/src/main/scala/naxriscv/lsu/DataCache.scala
++++ b/src/main/scala/naxriscv/lsu/DataCache.scala
+@@ -698,6 +698,7 @@ class DataCache(val p : DataCacheParameters) extends Component {
+ 
+   val io = new Bundle {
+     val lock = slave(LockPort())
++    val loadCovered = in Bool() default(False)   // STU: o load no estágio de controle não precisa da cache
+     val load = slave(DataLoadPort(
+       preTranslationWidth  = preTranslationWidth,
+       postTranslationWidth = postTranslationWidth,
+@@ -1463,7 +1464,7 @@ class DataCache(val p : DataCacheParameters) extends Component {
+       val startUpgrade = isValid && askUpgrade
+       val wayId = OHToUInt(WAYS_HITS)
+ 
+-      when(ABORD){
++      when(ABORD || io.loadCovered){
+         REDO := False
+         MISS := False
+         askUpgrade := False
+diff --git a/src/main/scala/naxriscv/lsu2/Lsu2Plugin.scala b/src/main/scala/naxriscv/lsu2/Lsu2Plugin.scala
+index 198d0d1..a0f2f0d 100644
+--- a/src/main/scala/naxriscv/lsu2/Lsu2Plugin.scala
++++ b/src/main/scala/naxriscv/lsu2/Lsu2Plugin.scala
+@@ -172,6 +172,7 @@ class Lsu2Plugin(var lqSize: Int,
+     val YOUNGER_LOAD_RESCHEDULE = Stageable(Bool())
+     val YOUNGER_LOAD_ID         = Stageable(LQ_ID)
+ 
++    val STU_OWN = Stageable(Bits(8 bits))
+     val LOAD_HAZARD_PRED_VALID = Stageable(Bool())
+     val LOAD_HAZARD_PRED_DELTA = Stageable(SQ_ID)
+     val LOAD_HAZARD_PRED_HIT   = Stageable(Bool())
+@@ -275,6 +276,9 @@ class Lsu2Plugin(var lqSize: Int,
+     val memToCpuRange = log2Up(cache.memDataWidth/8)-1 downto log2Up(wordBytes)
+ 
+     val rescheduling = commit.reschedulingPort(onCommit = true)
++    val stu = getServiceOption[naxriscv.stu.StuPlugin].map(_.state.get)
++    val stuSpec = stu.map(s => CombInit(s.spec)).getOrElse(False)
++    val stuDrained = stu.map(s => CombInit(s.bus.wbuf_empty)).getOrElse(True)   // nenhuma escrita aceita pendente na STU
+ 
+     val translationWake = Bool()
+     val sqWritebackEvent = Flow(SQ_ID)
+@@ -569,7 +573,7 @@ class Lsu2Plugin(var lqSize: Int,
+         val onFree = Flow(UInt(log2Up(sqSize) bits))
+         val onFreeLast = onFree.stage()
+         sqWritebackEvent << onFree
+-        setup.postCommitBusy setWhen(commit =/= free)
++        setup.postCommitBusy setWhen(commit =/= free || !stuDrained)
+       }
+ 
+       val tracker = new Area{
+@@ -1062,6 +1066,15 @@ class Lsu2Plugin(var lqSize: Int,
+         }
+       }
+ 
++      val stuLookup = for(st <- stu) yield new Area {
++        val stage = stages(sharedCheckSqAt)
++        import stage._
++        assert(sharedCheckSqAt == sharedFeedAt + setup.cacheLoad.translatedAt && cache.loadRspLatency == sharedCheckSqAt + 1)
++        st.bus.lk_valid := isValid && IS_LOAD && !IS_IO
++        st.bus.lk_addr  := B(ADDRESS_TRANSLATED).resized
++        st.bus.lk_strb  := DATA_MASK
++      }
++
+       val checkSqArbi = new Area{
+         val stage = stages(sharedCheckSqAt + 1) //Warning, if you remove the +1 remove some of the OLDER_STORE_COMPLETED bypass
+         import stage._
+@@ -1141,9 +1154,23 @@ class Lsu2Plugin(var lqSize: Int,
+         val rspSize    = CombInit(stage(SIZE))
+         val rspAddress = CombInit(stage(ADDRESS_PRE_TRANSLATION))
+         val rspUnsigned = CombInit(stage(UNSIGNED))
+-        val rspRaw     = rsp.data //CombInit(rsp.data.subdivideIn(wordWidth bits).read(ADDRESS_PRE_TRANSLATION(memToCpuRange)))
++        val rspRaw     = CombInit(rsp.data) //CombInit(rsp.data.subdivideIn(wordWidth bits).read(ADDRESS_PRE_TRANSLATION(memToCpuRange)))
+         val rspSplits  = rspRaw.subdivideIn(8 bits)
+         val rspShifted = Bits(wordWidth bits)
++        // STU: bytes retidos no buffer de escritas por cima do que veio da L1D
++        val stuRedo = False
++        for(st <- stu) STU_OWN := st.bus.lk_own
++        for(st <- stu) when(isValid && IS_LOAD){
++          for(b <- 0 until wordBytes) when(st.bus.lk_mask(b)){ rspRaw(b*8, 8 bits) := st.bus.lk_data(b*8, 8 bits) }
++          stuRedo setWhen(st.bus.lk_redo && !OLDER_STORE_HIT)
++        }
++        // todos os bytes vêm do buffer (ou, no worker, da fila de stores, que só depois vai
++        // para o buffer): a linha não é pedida, e o outro núcleo fica com ela
++        // Os stores também passam aqui para pedir a posse da linha: no worker quem pede é o buffer.
++        // Nem os acessos descartados depois de entrar na cache (rsp.valid sem isValid) precisam dela.
++        for(st <- stu) cache.logic.cache.io.loadCovered := isValid ? (IS_LOAD ?
++          (!IS_IO && ((DATA_MASK & ~st.bus.lk_mask) === 0 || st.spec && (OLDER_STORE_HIT || LOAD_HAZARD_PRED_HIT))) |
++          st.spec) | (st.spec && setup.cacheLoad.rsp.valid)
+ 
+         //Generate minimal mux to move from a wide aligned memory read to the register file shifter representation
+         for(i <- 0 until wordBytes){
+@@ -1192,7 +1219,7 @@ class Lsu2Plugin(var lqSize: Int,
+         }
+         fpuWriteSize := SIZE
+ 
+-        LOAD_WRITE_FAILURE := IS_LOAD && specialOverride && !IS_IO // IS_IO ??
++        LOAD_WRITE_FAILURE := IS_LOAD && (specialOverride && !IS_IO || stuRedo && !IS_IO) // IS_IO ??
+ 
+ 
+         MISS_ALIGNED := (1 to log2Up(wordWidth/8)).map(i => SIZE === i && ADDRESS_PRE_TRANSLATION(i-1 downto 0) =/= 0).orR
+@@ -1270,6 +1297,11 @@ class Lsu2Plugin(var lqSize: Int,
+           }
+         }
+ 
++        for(st <- stu){
++          st.bus.ld_valid := False
++          st.bus.ld_addr  := B(ADDRESS_TRANSLATED).resized
++          st.bus.ld_strb  := DATA_MASK & ~STU_OWN      // só o que foi lido da memória, não dos próprios stores
++        }
+         val redoTrigger = False
+         when(redoTrigger){
+           onLqSq(_.redoSet := True, _.redoSet := True)
+@@ -1336,7 +1368,8 @@ class Lsu2Plugin(var lqSize: Int,
+                     wakeRob.valid := True
+                     wakeRf.valid := True
+                   }
+-                  when(LR){
++                  for(st <- stu) when(!OLDER_STORE_HIT){ st.bus.ld_valid := True }
++                  when(LR && !stuSpec){
+                     lq.reservation.spawn(tpk.TRANSLATED)
+                   }
+                 } otherwise {
+@@ -1345,10 +1378,10 @@ class Lsu2Plugin(var lqSize: Int,
+ 
+                 val niceHazard = lq.regs.map(_.niceHazard).read(LQ_ID)
+                 val hazardAdd = U(0, hazardPredictionScoreWidth bits)
+-                when(niceHazard && LOAD_HAZARD_PRED_SCORE.andR){
++                when(niceHazard && !LOAD_HAZARD_PRED_SCORE.andR){   // saturado, o +1 zerava o placar e o hazard se repetia
+                   hazardAdd := 1
+                 }
+-                when(!niceHazard && !LOAD_HAZARD_PRED_SCORE.orR){
++                when(!niceHazard && LOAD_HAZARD_PRED_SCORE.orR){
+                   hazardAdd := hazardAdd.maxValue
+                 }
+                 val hz = lq.hazardPrediction
+@@ -1458,6 +1491,33 @@ class Lsu2Plugin(var lqSize: Int,
+ 
+ 
+         ptr.writeBack := ptr.writeBack + U(fire)
++
++        // STU: no worker, o store efetivado vai para o buffer e a porta da L1D fica com a
++        // drenagem das épocas aceitas; no head, espera se a linha ainda não foi drenada
++        val stuPath = for(st <- stu) yield new Area {
++          val bus = st.bus
++          bus.sb_valid := st.spec && ptr.writeBack =/= ptr.commit
++          bus.sb_addr  := B(mem.addressPost.readAsync(ptr.writeBackReal)).resized
++          bus.sb_data.assignDontCare()
++          switch(size){ for(s <- 0 to 3) is(s){ bus.sb_data.subdivideIn((1 << s)*8 bits).foreach(_ := data(0, (1 << s)*8 bits)) } }
++          bus.sb_strb  := AddressToMask(U(bus.sb_addr).resize(PHYSICAL_WIDTH), size, 8)
++          bus.h_st_addr := B(setup.cacheStore.cmd.address).resized
++          bus.dr_ready := False
++          when(!st.spec && bus.h_st_hold && !io){
++            setup.cacheStore.cmd.valid := False
++            fire := False
++          }
++          when(st.spec){
++            fire := bus.sb_valid && bus.sb_ready
++            setup.cacheStore.cmd.valid   := bus.dr_valid && waitOn.ready
++            setup.cacheStore.cmd.address := U(bus.dr_addr).resized
++            setup.cacheStore.cmd.mask    := bus.dr_strb
++            setup.cacheStore.cmd.data    := bus.dr_data
++            setup.cacheStore.cmd.io      := False
++            setup.cacheStore.cmd.prefetch := bus.dr_own
++            bus.dr_ready := waitOn.ready && setup.cacheStore.cmd.ready
++          }
++        }
+       }
+ 
+       val rsp = new Area{
+@@ -1500,6 +1560,20 @@ class Lsu2Plugin(var lqSize: Int,
+             }
+           }
+         }
++        val stuPath = for(st <- stu) yield new Area {
++          val bus = st.bus
++          val ok = delayed.last.valid && !delayed.last.generationKo && !delayed.last.flush && !delayed.last.prefetch
++          bus.dr_ack  := st.spec && ok && !delayed.last.redo
++          bus.dr_redo := st.spec && ok && delayed.last.redo
++          when(st.spec){
++            ptr.writeBack := ptr.writeBack + U(feed.fire)     // o redo foi da drenagem, não da SQ
++            sq.ptr.onFree.valid := feed.fire
++          }
++          bus.st_valid := st.spec ? feed.fire | (ok && !delayed.last.redo && !delayed.last.io)
++          val stAddr = st.spec ? U(bus.sb_addr).resize(PHYSICAL_WIDTH) | delayed.last.address
++          bus.st_addr := B(stAddr).resized
++          bus.st_strb := AddressToMask(stAddr, st.spec ? feed.size | mem.size.readAsync(ptr.freeReal), 8)
++        }
+ 
+         prefetch.predictor.io.prediction.rsp.valid   := delayed.last.valid && delayed.last.prefetch
+         prefetch.predictor.io.prediction.rsp.payload := delayed.last.refillSlot.orR
+@@ -1585,7 +1659,11 @@ class Lsu2Plugin(var lqSize: Int,
+       val hit = storeHit || loadHit
+ 
+       val fire = CombInit(RegNext(peripheralBus.rsp.fire) init(False))
+-      val enabled = RegInit(False) setWhen(hit) clearWhen(fire)
++      val enabled = RegInit(False) setWhen(hit && !stuSpec) clearWhen(fire)
++      for(st <- stu){
++        st.specDeny   setWhen(hit)
++        st.lsuSpecial setWhen((hit || enabled) && !st.spec)
++      }
+       val isStore = RegNextWhen(storeHit, hit)
+       val isLoad = RegNextWhen(!storeHit, hit)
+       val cmdSent = RegInit(False) setWhen(peripheralBus.cmd.fire) clearWhen(fire)
+@@ -1702,7 +1780,7 @@ class Lsu2Plugin(var lqSize: Int,
+ 
+         IDLE whenIsActive {
+           when(enabled && isAtomic){
+-            when(sq.ptr.commit === sq.ptr.free){
++            when(sq.ptr.commit === sq.ptr.free && stuDrained){
+               goto(LOCK_DELAY)
+             }
+           }
+@@ -1859,7 +1937,7 @@ class Lsu2Plugin(var lqSize: Int,
+       import stage._
+ 
+       val loadsDone = lq.ptr.alloc === lq.ptr.free
+-      val storeDone = sq.ptr.alloc === sq.ptr.free
++      val storeDone = sq.ptr.alloc === sq.ptr.free && stuDrained
+       val loadsWait, storesWait = False
+ 
+       case class FenceFlags() extends Bundle {
+@@ -1878,7 +1956,7 @@ class Lsu2Plugin(var lqSize: Int,
+           }
+           when((LR, i)){
+             trigger := True
+-            storesWait setWhen((MICRO_OP, i)(25)) //release
++            storesWait setWhen((MICRO_OP, i)(25) || !stuDrained) //release (STU: a reserva travaria a drenagem)
+           }
+         }
+       }
+@@ -1918,6 +1996,12 @@ class Lsu2Plugin(var lqSize: Int,
+     when(cache.writebackBusy){
+       lq.reservation.kill := True
+     }
++    for(st <- stu){
++      when(st.spec){ lq.reservation.kill := True }
++      val calm = sq.ptr.commit === sq.ptr.free && !sharedPip.stages.map(_.isValid).toList.orR && !lqSqArbitration.s1.isValid && !special.enabled
++      st.bus.quiet  := calm
++      st.bus.refill := cache.logic.cache.refill.push.valid.pull()
++    }
+ 
+     //TODO
+ //    store.writeback.feed.holdPrefetch setWhen(flush.busy)
+diff --git a/src/main/scala/naxriscv/misc/CommitPlugin.scala b/src/main/scala/naxriscv/misc/CommitPlugin.scala
+index d8c0ea3..29bf44d 100644
+--- a/src/main/scala/naxriscv/misc/CommitPlugin.scala
++++ b/src/main/scala/naxriscv/misc/CommitPlugin.scala
+@@ -42,6 +42,7 @@ class CommitPlugin(var commitCount : Int,
+   override def currentCommitRobId = logic.commit.head
+   override def isRobEmpty = setup.isRobEmpty
+   override def hasPendingRescheduling(): Bool = logic.reschedule.valid
++  def decodeTrapPc = getService[DecoderService].getTrap().epc
+   override def hasPendingTrapRescheduling(): Bool = logic.reschedule.valid && logic.reschedule.trap
+ 
+   //  TRAP_CAUSE_WIDTH.set(Handle())
+@@ -191,6 +192,23 @@ class CommitPlugin(var commitCount : Int,
+       reschedule.valid clearWhen(rescheduleHit)
+ 
+       var continue = True
++      // STU: parada em fronteira de instrução. A instrução na vez é barrada antes de
++      // efetivar e o pipeline é esvaziado pelo caminho normal de rescheduling.
++      val stu = getServiceOption[naxriscv.stu.StuPlugin].map(p => new Area {
++        val st = p.state.get
++        val bus = st.bus
++        val pcs = rob.readAsync(PC, ROB.COLS, event.robId)
++        val ops = rob.readAsync(naxriscv.Frontend.MICRO_OP, ROB.COLS, event.robId)
++        val stopping = RegInit(False) clearWhen(rescheduleHit)
++        val first, lastBpc = RegInit(False)     // primeira instrução depois de 'go' / a última foi o desvio de laço
++        val cnt = Reg(UInt(16 bits)) init(0)    // chegadas em 'head' a ignorar
++        val headPc = U(bus.head).resize(widthOf(PC))
++        val bpcPc = U(bus.bpc).resize(widthOf(PC))
++        when(rescheduleHit && stopping){ st.stopped := True }
++      })
++      var stuFirst, stuLast = CombInit(False)
++      var stuCnt = U(0, 16 bits)
++      for(a <- stu){ stuFirst = CombInit(a.first); stuLast = CombInit(a.lastBpc); stuCnt = CombInit(a.cnt) }
+       when(!ptr.empty) {
+         for (colId <- 0 until ROB.COLS) new Area{
+           setName(s"CommitPlugin_commit_slot_$colId")
+@@ -198,6 +216,33 @@ class CommitPlugin(var commitCount : Int,
+           val readyForCommit = ptr.robLineMaskRsp(colId)
+           val rescheduleHitSlot = reschedule.commit.rowHit && reschedule.commit.col === colId
+ 
++          val stuSlot = stu.map(a => new Area {
++            import a._
++            val pcHere = pcs(colId); val op = ops(colId)
++            val here = enable && continue && !stopping
++            val isHead = bus.head_v && pcHere === headPc
++            val arrive = isHead && !stuFirst
++            val sys = List(0x73, 0x0F, 0x2F).map(op(6 downto 0) === _).orR
++            val isWfi = op === B(0x10500073l, 32 bits)
++            val fault = rescheduleHitSlot && reschedule.trap && reschedule.cause =/= naxriscv.execute.EnvCallPlugin.CAUSE_REDO
++            val deny = st.spec && (sys || fault || st.specDeny)
++            val normal = arrive && bus.stop_en && stuCnt === 0 ||
++                         st.spec && (bus.halt || stuLast && !isHead && bus.head_v)
++            val doStop = here && (st.grabReq || !st.grabReq && (normal || deny)) && !st.lsuSpecial
++            val hold = here && isWfi && !st.wake && !st.spec
++            when(doStop){
++              st.stop := True; st.stopPc := pcHere; st.stopExc := deny && !normal && !st.grabReq
++              stopping := True
++              reschedule.fresh := True; reschedule.valid := True; reschedule.trap := False; reschedule.skipCommit := True
++              reschedule.robId := event.robId(ROB.ID_WIDTH - 1 downto log2Up(ROB.COLS)) @@ U(colId, log2Up(ROB.COLS) bits)
++              reschedule.pcTarget := pcHere; reschedule.reason := 0
++            }
++            when(hold && !doStop){ st.wfiWait := True }
++            continue \= continue && !doStop && !hold     // parando: a vez é do rescheduling, que não efetiva nada
++            // = event.mask(colId), que não pode ser lido aqui sem fechar um laço combinacional
++            val fires = enable && continue && readyForCommit && !(rescheduleHitSlot && reschedule.skipCommit)
++            when(fires){ stuFirst \= False; stuLast \= pcHere === bpcPc; stuCnt \= stuCnt - U(arrive && stuCnt =/= 0) }
++          })
+           when(enable){
+             when(continue){
+               when(readyForCommit && !(rescheduleHitSlot && reschedule.skipCommit)) {
+@@ -227,6 +272,13 @@ class CommitPlugin(var commitCount : Int,
+           headNext := ptr.allocNext.resized
+         }
+       }
++      val stuEnd = stu.map(a => new Area {
++        import a._
++        first := stuFirst; lastBpc := stuLast; cnt := stuCnt
++        when(!bus.stop_en && !st.spec){ cnt := 0 }     // sobra de uma época desfeita
++        when(bus.go && st.frozen){ first := True; lastBpc := False; cnt := bus.go_cnt }
++        when(st.redirect){ reschedule.fresh := True; reschedule.trap := False; reschedule.pcTarget := st.redirectPc; reschedule.reason := 0 }
++      })
+     }
+ 
+     val free = new Area{
+diff --git a/src/main/scala/naxriscv/misc/PerformanceCounterPlugin.scala b/src/main/scala/naxriscv/misc/PerformanceCounterPlugin.scala
+index 66579d5..ef92e8e 100644
+--- a/src/main/scala/naxriscv/misc/PerformanceCounterPlugin.scala
++++ b/src/main/scala/naxriscv/misc/PerformanceCounterPlugin.scala
+@@ -60,6 +60,7 @@ class PerformanceCounterPlugin(var additionalCounterCount : Int,
+     val commitMask = getService[CommitService].onCommit().mask
+     val commitCount = CountOne(commitMask)
+     val ignoreNextCommit = RegInit(False)
++    getServiceOption[naxriscv.stu.StuPlugin].foreach(p => when(p.state.spec){ commitCount := 0 })
+     when(ignoreNextCommit){
+       commitCount := 0
+       ignoreNextCommit clearWhen(commitMask.orR)
+diff --git a/src/main/scala/naxriscv/misc/PrivilegedPlugin.scala b/src/main/scala/naxriscv/misc/PrivilegedPlugin.scala
+index 7da9a37..70d0f5b 100644
+--- a/src/main/scala/naxriscv/misc/PrivilegedPlugin.scala
++++ b/src/main/scala/naxriscv/misc/PrivilegedPlugin.scala
+@@ -673,6 +673,13 @@ class PrivilegedPlugin(var p : PrivilegedConfig) extends Plugin with PrivilegedS
+       }
+     }
+ 
++    val stu = getServiceOption[naxriscv.stu.StuPlugin].map(p => new Area {
++      val st = p.state.get
++      st.wake setWhen(interruptSpecs.map(_.cond).orR)
++      st.irq  setWhen(CombInit(interrupt.valid))
++      interrupt.valid clearWhen(st.spec)
++    })
++
+     val decoderInterrupt = new Area{
+       val raised = RegInit(False)
+       val pendingInterrupt = RegNext(interrupt.valid) init(False)
+@@ -940,6 +947,7 @@ class PrivilegedPlugin(var p : PrivilegedConfig) extends Plugin with PrivilegedS
+         setup.jump.valid := True
+         setup.jump.pc := U(readed).resized //TODO mask
+         trap.fire := True
++        getServiceOption[naxriscv.stu.StuPlugin].foreach(_.state.trap := True)
+         setup.privilege := trap.targetPrivilege
+         switch(trap.targetPrivilege){
+           is(3){
+diff --git a/src/main/scala/naxriscv/misc/RegFilePlugin.scala b/src/main/scala/naxriscv/misc/RegFilePlugin.scala
+index e7616d5..48a3eec 100644
+--- a/src/main/scala/naxriscv/misc/RegFilePlugin.scala
++++ b/src/main/scala/naxriscv/misc/RegFilePlugin.scala
+@@ -330,6 +330,22 @@ class RegFilePlugin(var spec : RegfileSpec,
+       }
+     }
+ 
++    // STU: com o pipeline vazio, a cópia de contexto usa as portas que já existem
++    val stu = getServiceOption[naxriscv.stu.StuPlugin].map(p => new Area {
++      val st = p.state.get
++      val isInt = spec == naxriscv.riscv.IntRegFile
++      val merges = writeMerges.toList
++      for(i <- 0 until 2){
++        when(st.ctxRead){ regfile.io.reads(i).address := (if(isInt) st.raInt else st.raFp)(i).resized }
++        (if(isInt) st.rdInt else st.rdFp)(i) := regfile.io.reads(i).data
++        when((if(isInt) st.weInt else st.weFp)(i)){
++          merges(i).bus.valid := True
++          merges(i).bus.address := (if(isInt) st.waInt else st.waFp)(i).resized
++          merges(i).bus.data := st.wd(i)
++        }
++      }
++    })
++
+     //Used for tracing in verilator sim
+     val writeEvents = Vec(writeMerges.map(e => CombInit(e.bus)))
+     writeEvents.setName(spec.getName()+"_write").addAttribute(Verilator.public)
+diff --git a/src/main/scala/naxriscv/platform/tilelinkdemo/SocDemo.scala b/src/main/scala/naxriscv/platform/tilelinkdemo/SocDemo.scala
+index c079272..cfe4261 100644
+--- a/src/main/scala/naxriscv/platform/tilelinkdemo/SocDemo.scala
++++ b/src/main/scala/naxriscv/platform/tilelinkdemo/SocDemo.scala
+@@ -22,7 +22,8 @@ class SocDemo(cpuCount : Int,
+               xlen : Int = 32,
+               withRvc: Boolean = true,
+               withFloat: Boolean = true,
+-              withDouble: Boolean = false
++              withDouble: Boolean = false,
++              extraPlugins : Int => Seq[naxriscv.utilities.Plugin] = _ => Nil
+              ) extends Component {
+   // Create a few NaxRiscv cpu
+ val naxes = for(hartId <- 0 until cpuCount) yield
+@@ -34,7 +35,7 @@ val naxes = for(hartId <- 0 until cpuCount) yield
+       withRvc = withRvc,
+       withFloat = withFloat,
+       withDouble = withDouble
+-    )
++    ) ++ extraPlugins(hartId)
+   )
+ 
+   // As NaxRiscv may emit memory request to some unmapped memory space, we need to catch those with TransactionFilter
+diff --git a/src/main/scala/naxriscv/stu/StuPlugin.scala b/src/main/scala/naxriscv/stu/StuPlugin.scala
+new file mode 100644
+index 0000000..f8d486c
+--- /dev/null
++++ b/src/main/scala/naxriscv/stu/StuPlugin.scala
+@@ -0,0 +1,217 @@
++// StuPlugin.scala — ganchos da STU (Speculative Threading Unit) no NaxRiscv.
++//
++// O plugin concentra os sinais e o estado; os pontos de acoplamento nos outros plugins
++// só existem quando ele está presente (getServiceOption), então o núcleo sem STU gera
++// o mesmo hardware de antes.
++//   CommitPlugin     congela em fronteira de instrução; WFI espera de verdade
++//   RegFile/RfTranslation/RfAllocation   cópia de contexto pelo mapa efetivado
++//   Lsu2Plugin       stores do worker vão para o buffer da STU; loads recebem por cima
++//   Privileged/CSR/EnvCall/FPU/Decoder   nada disso muda estado enquanto especula
++package naxriscv.stu
++
++import naxriscv._
++import naxriscv.Global._
++import naxriscv.Frontend._
++import naxriscv.interfaces._
++import naxriscv.misc._
++import naxriscv.riscv._
++import naxriscv.utilities._
++import spinal.core._
++import spinal.lib._
++
++// Portas do núcleo para a STU. Endereços em 64 bits (com extensão de sinal).
++case class StuCore() extends Bundle with IMasterSlave {
++  val head_v = Bool(); val head, bpc = Bits(64 bits)
++  val stop_en, halt, grab, drop, go = Bool()
++  val go_pc = Bits(64 bits); val go_cnt = UInt(16 bits)
++  val rf_ra, rf_wa = Vec.fill(2)(UInt(6 bits))
++  val rf_we = Bits(2 bits); val rf_wd = Vec.fill(2)(Bits(64 bits))
++  val c_fflags = Bits(5 bits); val c_fp_dirty, wbuf_empty = Bool()
++  val lk_mask, lk_own = Bits(8 bits); val lk_data = Bits(64 bits); val lk_redo = Bool()
++  val sb_ready, h_st_hold = Bool()
++  val dr_valid, dr_own = Bool(); val dr_addr, dr_data = Bits(64 bits); val dr_strb = Bits(8 bits)
++
++  val tap_valid, tap_rd_en, tap_rd_fp = Bits(2 bits)
++  val tap_pc, tap_npc = Vec.fill(2)(Bits(64 bits)); val tap_instr = Vec.fill(2)(Bits(32 bits))
++  val tap_rd_val, tap_rd_old = Vec.fill(2)(Bits(16 bits))
++  val frozen, spec, exc, idle, wake, irq, trap, quiet, refill = Bool()
++  val pc = Bits(64 bits); val fflags = Bits(5 bits); val rf_rd = Vec.fill(2)(Bits(64 bits))
++  val lk_valid = Bool(); val lk_addr = Bits(64 bits); val lk_strb = Bits(8 bits)
++  val ld_valid, st_valid = Bool(); val ld_addr, st_addr = Bits(64 bits); val ld_strb, st_strb = Bits(8 bits)
++  val sb_valid = Bool(); val sb_addr, sb_data = Bits(64 bits); val sb_strb = Bits(8 bits)
++  val h_st_addr = Bits(64 bits)
++  val dr_ready, dr_ack, dr_redo = Bool()
++  val ctx = Bits(80 bits)          // privilégio e tradução: os dois harts precisam ter igual
++
++  override def asMaster() = {      // mestre = STU
++    out(head_v, head, bpc, stop_en, halt, grab, drop, go, go_pc, go_cnt, rf_ra, rf_wa, rf_we, rf_wd, c_fflags, c_fp_dirty, wbuf_empty,
++      lk_mask, lk_own, lk_data, lk_redo, sb_ready, h_st_hold, dr_valid, dr_own, dr_addr, dr_data, dr_strb)
++    in(tap_valid, tap_rd_en, tap_rd_fp, tap_pc, tap_npc, tap_instr, tap_rd_val, tap_rd_old, frozen, spec, exc, idle, wake, irq, trap,
++      quiet, refill, pc, fflags, rf_rd, lk_valid, lk_addr, lk_strb, ld_valid, st_valid, ld_addr, st_addr, ld_strb, st_strb,
++      sb_valid, sb_addr, sb_data, sb_strb, h_st_addr, dr_ready, dr_ack, dr_redo, ctx)
++  }
++}
++
++class StuPlugin(val worker : Boolean) extends Plugin {
++  // Estado visto pelos outros plugins
++  val state = create early new Area {
++    val bus    = slave(StuCore()).setName("stu")
++    val frozen = RegInit(False)          // ROB vazio e alocação parada
++    val spec   = RegInit(False)          // executando como worker
++    val busy   = False                   // salvando/restaurando o contexto do próprio hart
++    // CommitPlugin -> daqui
++    val stop, stopExc, wfiWait = False
++    val stopPc = PC(); stopPc.assignDontCare()
++    val stopped = False                  // a parada chegou ao commit: pipeline vazio
++    // daqui -> CommitPlugin
++    val grabReq  = RegInit(False)
++    val redirect = False                 // descarta o que o frontend já buscou
++    val redirectPc = PC(); redirectPc.assignDontCare()
++    // outros plugins -> daqui
++    val decodeTrap = False               // instrução ilegal/falha de busca, com o ROB vazio
++    val specDeny   = False               // MMIO na vez de efetivar
++    val lsuSpecial = False               // MMIO/atômico já começou: não dá mais para parar antes dele
++    val wake, irq, trap = False
++    // cópia de contexto: registradores físicos do mapa efetivado
++    val raInt, raFp, waInt, waFp = Vec.fill(2)(UInt(6 bits))
++    val ctxRead = False
++    val weInt, weFp = B"00"
++    val wd = Vec.fill(2)(Bits(64 bits))
++    val archRead, archWrite = Vec.fill(2)(UInt(6 bits))
++    val rdInt, rdFp = Vec.fill(2)(Bits(64 bits))
++  }
++
++  val setup = create early new Area {
++    val rob = getService[RobService]
++    rob.retain()
++    val rfInt = findService[RegfileService](_.rfSpec == IntRegFile)
++    // leitura do valor novo e do anterior de rd, para o aprendizado de strides
++    val valRead = List.fill(2)(rfInt.newRead(withReady = false, forceNoBypass = true))
++    val oldRead = List.fill(2)(rfInt.newRead(withReady = false, forceNoBypass = true))
++  }
++
++  val logic = create late new Area {
++    val st = state.get
++    import st._
++    val decoder = getService[DecoderService]
++    val commit = getService[CommitService]
++    val rob = setup.rob
++    def sx(p : UInt) = B(S(p, 64 bits))
++
++    // ---------------- congelar, seguir, tomar e devolver ----------------
++    val pc    = Reg(PC())
++    val saved = Reg(PC())
++    val exc   = RegInit(False)
++    val goPend = RegInit(False)
++    val save   = worker generate RegInit(False)       // salvando
++    val rest   = worker generate RegInit(False)       // restaurando
++    val step   = Reg(UInt(6 bits)) init (0)
++    // o tap das últimas instruções ainda usa o banco nos 2 ciclos depois da parada
++    ctxRead setWhen (frozen && Delay(frozen, 2, init = False))
++    if (worker) ctxRead setWhen (save)
++    val excPend = RegInit(False)
++    when(stop) { pc := stopPc; excPend := stopExc }
++    when(stopped) {
++      frozen := True; exc := excPend
++      if (worker) when(grabReq) { grabReq := False; saved := pc; save := True; step := 0 }
++    }
++    when(spec && decodeTrap && !frozen) { frozen := True; exc := True; pc := commit.asInstanceOf[CommitPlugin].decodeTrapPc }
++    val go = bus.go && frozen
++    val goPc = U(bus.go_pc).resize(widthOf(PC))
++    when(go) {
++      exc := False
++      when(goPc =/= pc || exc) { redirect := True; redirectPc := goPc; goPend := True } otherwise { frozen := False }
++      pc := goPc
++    }
++    when(goPend) { goPend := False; frozen := False }
++    if (worker) {
++      when(bus.grab) { spec := True; grabReq := True }
++      when(save) { step := step + 1; when(step === 31) { save := False } }
++      when(bus.drop) { rest := True; step := 0 }
++      when(rest) {
++        step := step + 1
++        when(step === 32) { rest := False; spec := False; redirect := True; redirectPc := saved; pc := saved; goPend := True; exc := False }
++      }
++      busy setWhen (save || rest)
++    }
++
++    // ---------------- contexto ----------------
++    val shadow = worker generate new Area {
++      val memI, memF = Mem.fill(32)(Bits(64 bits))
++      val i = step.resize(5)
++      memI.write(i, rdInt(0), save); memF.write(i, rdFp(1), save)
++      val qI = memI.readSync(i); val qF = memF.readSync(i)
++      val wi = RegNext(i); val wv = RegNext(rest && !step.msb) init (False)
++    }
++    for (p <- 0 until 2) {
++      archRead(p) := bus.rf_ra(p); archWrite(p) := bus.rf_wa(p); wd(p) := bus.rf_wd(p)
++      weInt(p) := frozen && bus.rf_we(p) && !bus.rf_wa(p)(5) && bus.rf_wa(p) =/= 0
++      weFp(p)  := frozen && bus.rf_we(p) && bus.rf_wa(p)(5)
++      if (worker) {
++        when(save) { archRead(p) := U(p, 1 bits) @@ shadow.i }
++        when(rest || shadow.wv) {
++          archWrite(p) := U(p, 1 bits) @@ shadow.wi
++          wd(p) := (if (p == 0) shadow.qI else shadow.qF)
++          weInt(p) := Bool(p == 0) && shadow.wv && shadow.wi =/= 0
++          weFp(p)  := Bool(p == 1) && shadow.wv
++        }
++      }
++      bus.rf_rd(p) := bus.rf_ra(p)(5) ? rdFp(p) | ((bus.rf_ra(p) === 0) ? B(0, 64 bits) | rdInt(p))
++    }
++
++    // ---------------- tap ----------------
++    // A instrução sai do tap quando a seguinte é conhecida: é dela que vem o próximo PC.
++    case class Ent() extends Bundle {
++      val pc = PC(); val op = MICRO_OP(); val we = decoder.WRITE_RD()
++      val rf = decoder.REGFILE_RD(); val pd = decoder.PHYS_RD(); val po = decoder.PHYS_RD_FREE()
++    }
++    val tap = new Area {
++      val ev = commit.onCommit()
++      def rd[T <: Data](k : spinal.lib.pipeline.Stageable[T]) = rob.readAsync(k, COMMIT_COUNT, ev.robId)
++      val pcs = rd(PC); val ops = rd(MICRO_OP); val wes = rd(decoder.WRITE_RD); val rfs = rd(decoder.REGFILE_RD)
++      val pds = rd(decoder.PHYS_RD); val pos = rd(decoder.PHYS_RD_FREE)
++      val s = for (i <- 0 until 2) yield {
++        val e = Ent(); e.pc := pcs(i); e.op := ops(i); e.we := wes(i); e.rf := rfs(i); e.pd := pds(i); e.po := pos(i); e
++      }
++      val pend = Reg(Ent()); val pv = RegInit(False)
++      val any = ev.mask.orR; val both = ev.mask.andR
++      val a = ev.mask(0) ? s(0) | s(1)
++      val o = Vec.fill(2)(Ent()); val n = Vec.fill(2)(PC()); val v = Bits(2 bits)
++      o(0) := pend; n(0) := any ? a.pc | stopPc; v(0) := pv && (any || stop)
++      o(1) := a;    n(1) := both ? s(1).pc | stopPc; v(1) := both || any && stop
++      when(any || stop) { pv := any && !stop; pend := both ? s(1) | a }
++      when(go) { pv := False }
++      val v1 = RegNext(v) init (0); val o1 = RegNext(o); val n1 = RegNext(n)
++      val v2 = RegNext(v1) init (0); val o2 = RegNext(o1); val n2 = RegNext(n1)
++      bus.tap_valid := v2
++      for (i <- 0 until 2) {
++        setup.valRead(i).valid := True; setup.valRead(i).address := o2(i).pd
++        setup.oldRead(i).valid := True; setup.oldRead(i).address := o2(i).po
++        bus.tap_rd_val(i) := setup.valRead(i).data(15 downto 0)
++        bus.tap_rd_old(i) := setup.oldRead(i).data(15 downto 0)
++        bus.tap_pc(i) := sx(o2(i).pc); bus.tap_npc(i) := sx(n2(i)); bus.tap_instr(i) := o2(i).op
++        bus.tap_rd_en(i) := o2(i).we; bus.tap_rd_fp(i) := o2(i).rf =/= decoder.REGFILE_RD.rfToId(IntRegFile)
++      }
++    }
++
++    bus.frozen := frozen && !busy && !goPend
++    bus.spec   := spec
++    bus.exc    := exc
++    bus.idle   := wfiWait && !wake && !spec && !grabReq && bus.quiet
++    bus.wake   := wake
++    bus.irq    := irq
++    bus.trap   := trap
++    bus.pc     := sx(pc)
++    // contexto de privilégio e tradução
++    bus.ctx := context
++    rob.release()
++  }
++
++  private def context : Bits = {
++    val mmu  = getService[MmuPlugin].logic.get
++    val priv = getService[PrivilegedPlugin]
++    val frm : Bits = getServiceOption[naxriscv.execute.fpu.FpuWriteback].map(_.logic.get.rm).getOrElse(B(0, 3 bits))
++    (priv.setup.get.privilege ## mmu.satp.mode ## mmu.satp.ppn ## mmu.status.mxr ## mmu.status.sum ## mmu.status.mprv ##
++      priv.logic.get.machine.mstatus.mpp.asBits.andMask(mmu.status.mprv) ## priv.setup.get.isFpuEnabled ## frm).resize(80)
++  }
++}
+diff --git a/src/main/scala/naxriscv/stu/StuSoc.scala b/src/main/scala/naxriscv/stu/StuSoc.scala
+new file mode 100644
+index 0000000..55611a1
+--- /dev/null
++++ b/src/main/scala/naxriscv/stu/StuSoc.scala
+@@ -0,0 +1,88 @@
++package naxriscv.stu
++import naxriscv.misc.CommitPlugin
++import naxriscv.platform.TilelinkNaxRiscvFiber
++import naxriscv.platform.tilelinkdemo.SocDemo
++import naxriscv.utilities.Plugin
++import spinal.core._
++import spinal.core.fiber._
++import spinal.lib._
++
++class stu_nax extends BlackBox {
++  val clk, rst, enable, compose = in Bool()
++  val tap_valid, tap_rd_en, tap_rd_fp = in Bits(4 bits)
++  val tap_pc, tap_npc = in Bits(256 bits); val tap_instr = in Bits(128 bits); val tap_rd_val, tap_rd_old = in Bits(64 bits)
++  val frozen, spec, exc, idle, wake, irq, trap, quiet, refill = in Bits(2 bits)
++  val pc, rf_rd0, rf_rd1 = in Bits(128 bits); val fflags = in Bits(10 bits); val ctx_ok = in Bool()
++  val head_v = out Bool(); val head, bpc = out Bits(64 bits)
++  val stop_en, halt, grab, drop, go = out Bits(2 bits)
++  val go_pc = out Bits(128 bits); val go_cnt = out Bits(32 bits)
++  val rf_ra0, rf_ra1, rf_wa0, rf_wa1 = out Bits(6 bits); val rf_we = out Bits(4 bits); val rf_wd0, rf_wd1 = out Bits(128 bits)
++  val c_fflags = out Bits(5 bits); val c_fp_dirty, wbuf_empty = out Bool()
++  val lk_valid = in Bits(2 bits); val lk_addr = in Bits(128 bits); val lk_strb = in Bits(16 bits)
++  val lk_mask, lk_own = out Bits(16 bits); val lk_data = out Bits(64 bits); val lk_redo = out Bits(2 bits)
++  val ld_valid, st_valid = in Bits(2 bits); val ld_addr, st_addr = in Bits(128 bits); val ld_strb, st_strb = in Bits(16 bits)
++  val sb_valid = in Bool(); val sb_ready = out Bool(); val sb_addr, sb_data = in Bits(64 bits); val sb_strb = in Bits(8 bits)
++  val h_st_addr = in Bits(64 bits); val h_st_hold = out Bool()
++  val dr_valid, dr_own = out Bool(); val dr_addr, dr_data = out Bits(64 bits); val dr_strb = out Bits(8 bits)
++  val dr_ready, dr_ack, dr_redo = in Bool()
++  val epoch, commit, squash = out Bool(); val stats = out Bits(640 bits)
++  mapCurrentClockDomain(clk, rst)
++
++  def connect(h : StuCore, w : StuCore): Unit = {
++    val p = List(h, w)
++    def cat(f : StuCore => Bits) = f(w) ## f(h)
++    tap_valid := cat(_.tap_valid); tap_rd_en := cat(_.tap_rd_en); tap_rd_fp := cat(_.tap_rd_fp)
++    tap_pc := cat(_.tap_pc.asBits); tap_npc := cat(_.tap_npc.asBits); tap_instr := cat(_.tap_instr.asBits)
++    tap_rd_val := cat(_.tap_rd_val.asBits); tap_rd_old := cat(_.tap_rd_old.asBits)
++    frozen := cat(_.frozen.asBits); spec := cat(_.spec.asBits); exc := cat(_.exc.asBits); idle := cat(_.idle.asBits)
++    wake := cat(_.wake.asBits); irq := cat(_.irq.asBits); trap := cat(_.trap.asBits); quiet := cat(_.quiet.asBits); refill := cat(_.refill.asBits)
++    pc := cat(_.pc); fflags := cat(_.fflags); rf_rd0 := cat(_.rf_rd(0)); rf_rd1 := cat(_.rf_rd(1))
++    ctx_ok := RegNext(h.ctx === w.ctx) init (False)
++    lk_valid := cat(_.lk_valid.asBits); lk_addr := cat(_.lk_addr); lk_strb := cat(_.lk_strb)
++    ld_valid := cat(_.ld_valid.asBits); ld_addr := cat(_.ld_addr); ld_strb := cat(_.ld_strb)
++    st_valid := cat(_.st_valid.asBits); st_addr := cat(_.st_addr); st_strb := cat(_.st_strb)
++    sb_valid := w.sb_valid; sb_addr := w.sb_addr; sb_data := w.sb_data; sb_strb := w.sb_strb; h_st_addr := h.h_st_addr
++    dr_ready := w.dr_ready; dr_ack := w.dr_ack; dr_redo := w.dr_redo
++    for ((c, i) <- p.zipWithIndex) {
++      c.head_v := head_v; c.head := head; c.bpc := bpc
++      c.stop_en := stop_en(i); c.halt := halt(i); c.grab := grab(i); c.drop := drop(i); c.go := go(i)
++      c.go_pc := go_pc(i * 64, 64 bits); c.go_cnt := U(go_cnt(i * 16, 16 bits))
++      c.rf_ra(0) := U(rf_ra0); c.rf_ra(1) := U(rf_ra1); c.rf_wa(0) := U(rf_wa0); c.rf_wa(1) := U(rf_wa1)
++      c.rf_we := rf_we(i * 2, 2 bits); c.rf_wd(0) := rf_wd0(i * 64, 64 bits); c.rf_wd(1) := rf_wd1(i * 64, 64 bits)
++      c.c_fflags := (if (i == 0) c_fflags else B(0, 5 bits)); c.c_fp_dirty := c_fp_dirty && Bool(i == 0); c.wbuf_empty := wbuf_empty
++      c.lk_mask := lk_mask(i * 8, 8 bits); c.lk_own := lk_own(i * 8, 8 bits); c.lk_data := lk_data; c.lk_redo := lk_redo(i)
++      c.sb_ready := sb_ready && Bool(i == 1); c.h_st_hold := h_st_hold && Bool(i == 0)
++      c.dr_valid := dr_valid && Bool(i == 1); c.dr_own := dr_own; c.dr_addr := dr_addr; c.dr_data := dr_data; c.dr_strb := dr_strb
++    }
++  }
++}
++
++// SoC de demonstração do próprio NaxRiscv (2 harts, L2 coerente de 128 KB), RV64GC.
++class StuSoc(val withStu : Boolean) extends SocDemo(2, withL2 = true, xlen = 64, withRvc = true, withFloat = true, withDouble = true,
++    extraPlugins = hart => if (withStu) Seq(new StuPlugin(worker = hart == 1)) else Nil) {
++  setDefinitionName(if (withStu) "SocStu" else "SocBase")
++  val trace = Fiber build new Area {
++    val harts = for (nax <- naxes) yield new Area {
++      nax.thread.get
++      val cp   = nax.plugins.collectFirst { case p : CommitPlugin => p }.get
++      val mask = out(CombInit(cp.logic.get.commit.event.mask.pull()))
++      val pc   = for (p <- cp.logic.get.whitebox.commit_pc) yield out(CombInit(p.pull()))
++    }
++  }
++  val stu = withStu generate (Fiber build new AreaRoot {
++    val stu_enable, stu_compose = in Bool()
++    val buses = for (nax <- naxes) yield {
++      nax.thread.get
++      nax.plugins.collectFirst { case p : StuPlugin => p }.get.state.get.bus
++    }
++    val u = new stu_nax()
++    u.enable := stu_enable; u.compose := stu_compose
++    u.connect(buses(0), buses(1))
++    val stu_epoch = out(CombInit(u.epoch)); val stu_commit = out(CombInit(u.commit)); val stu_squash = out(CombInit(u.squash))
++    val stu_spec = out(CombInit(buses(1).spec)); val stu_stats = out(CombInit(u.stats))
++  })
++}
++object Gen extends App {
++  SpinalConfig(targetDirectory = args(1), defaultConfigForClockDomains = ClockDomainConfig(resetKind = ASYNC))
++    .includeSimulation.generateVerilog(new StuSoc(args(0) == "stu"))
++}

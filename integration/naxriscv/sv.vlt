@@ -1,0 +1,2 @@
+`verilator_config
+no_inline -module "stu_nax"

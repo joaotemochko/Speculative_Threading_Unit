@@ -13,6 +13,9 @@
 `ifndef STU_TAPS
  `define STU_TAPS 2
 `endif
+`ifndef STU_PA
+ `define STU_PA 56
+`endif
 package stu_pkg;
 
   // --- Configuração ---
@@ -23,8 +26,9 @@ package stu_pkg;
   parameter int REG_WIDTH  = 64;
   parameter int TW         = `STU_TAPS;  // instruções efetivadas por ciclo e por núcleo
   parameter int KW         = 4;      // log2(K) ocupa KW bits
+  parameter int NW         = 11;     // K, iterações por chunk (até 1024)
   parameter int SW         = 16;     // bits do stride aprendido (com sinal)
-  parameter int LINE_W     = 50;     // PA[55:6]: linha de 64 B
+  parameter int LINE_W     = `STU_PA - 6;   // linha de 64 B; STU_PA = bits de endereço físico do núcleo
 
   typedef logic [ADDR_WIDTH-1:0] addr_t;
   typedef logic [31:0]           instr_t;

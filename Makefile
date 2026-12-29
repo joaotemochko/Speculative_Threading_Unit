@@ -37,7 +37,7 @@ C    := $(B)/$(CORE)
 RTL  := $(subst %,$(CORE),$(MODS) cluster/%_interconnect)
 STU  := $(addprefix src/,stu_pkg.sv stu_safety_filter.sv stu_loop_detector.sv \
         stu_profit_predictor.sv stu_live_in_table.sv stu_context_manager.sv stu_store_buffer.sv \
-        stu_memory_tracker.sv stu_validator.sv stu_perf_counters.sv stu_fork_controller.sv stu_top.sv)
+        stu_memory_tracker.sv stu_validator.sv stu_perf_counters.sv stu_fork_controller.sv stu_engine.sv stu_top.sv)
 VF   := --output-split 8000 --cc --exe --build -j $(J) -O3 --assert --x-assign fast --x-initial fast -Wno-fatal -Wno-WIDTH -Wno-UNUSED \
         -Wno-UNOPTFLAT -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY -Wno-CASEINCOMPLETE -Wno-USEBEFOREDECL
 CXXF := -O2 -std=c++17 -I$(SRC)/tb/sim -DTW=$(TW)
@@ -115,3 +115,22 @@ test: sims elfs isa
 bench: sims elfs
 	python3 tests/run.py --core $(CORE) --set all --lat 10,40 --json $(C)/bench.json
 .PHONY: isa isa-elfs test bench
+
+# --- NaxRiscv (núcleo OoO de terceiros, capaz de rodar Linux) ---
+# Uma vez: integration/naxriscv/build.sh fetch; depois 'gen base' e 'gen stu'.
+nax:
+	integration/naxriscv/build.sh sim base
+	integration/naxriscv/build.sh sim stu
+	python3 tests/build_nax.py
+nax-test:
+	python3 tests/run_nax.py --cfg stu,off,nocomp,irq
+	python3 tests/fuzz.py --core nax -n 80
+	python3 tests/fuzz.py --core nax -n 80 --window 0.5
+nax-bench:
+	python3 tests/run_nax.py --lat 40 -v
+nax-area:
+	python3 syn/flow_nax.py synth
+	python3 syn/flow_nax.py core base
+	python3 syn/flow_nax.py core stu
+	python3 syn/flow_nax.py area
+.PHONY: nax nax-test nax-bench nax-area
