@@ -1,0 +1,531 @@
+diff -ru a/rtl/backend/supernova_lsu.sv b/rtl/backend/supernova_lsu.sv
+--- a/rtl/backend/supernova_lsu.sv
++++ b/rtl/backend/supernova_lsu.sv
+@@ -74,6 +74,17 @@
+     output logic         sq_pop,         // um store saiu da SQ neste ciclo
+     output logic         st_quiet,       // SQ sem stores efetivados e SB vazio
+ 
++    // STU
++    input  wire          stu_spec,       // especulando: MMIO e atômicos não executam (replay)
++    output logic         stu_deny,       // ... e este é um deles
++    output logic         stu_quiet,      // nada pendente na LSU
++    output logic         stu_ld_v,       // load cacheável lido da L1D (PA), em ordem de execução
++    output logic [49:0]  stu_ld_line,
++    output logic [63:0]  stu_ld_mask,
++    output logic         stu_st_v,       // store cacheável efetivado chegando à L1D
++    output logic [49:0]  stu_st_line,
++    output logic [63:0]  stu_st_mask,
++
+     // estado de tradução
+     input  wire  [63:0]  satp,
+     input  wire  [1:0]   priv,
+@@ -480,6 +491,7 @@
+         go_refill  = 1'b0;
+         go_unc     = 1'b0;
+         inval_dtlb = 1'b0;
++        stu_deny   = 1'b0;
+ 
+         if (req_valid && !kill && !orphan) begin
+             if (state == L_ATOM) begin
+@@ -557,6 +569,8 @@
+                     // endereço físico inexistente: access fault precisa
+                     done = 1'b1; exc = 1'b1;
+                     exc_cause = acc_read_perm ? EXC_LOAD_ACCESS_FAULT : EXC_STORE_ACCESS_FAULT;
++                end else if (stu_spec && !(cacheable && (is_load || is_store))) begin
++                    done = 1'b1; replay = 1'b1; stu_deny = 1'b1;
+                 end else if (is_store) begin
+                     // ---------------- store ----------------
+                     if (!xdw) begin
+@@ -696,6 +710,16 @@
+     logic do_push;
+     assign do_push = do_direct_push || (drain_go && !drain_skip);
+ 
++    // STU: bytes vindos da SQ não são leitura de memória
++    assign stu_quiet   = st_quiet && (state == L_IDLE) && !req_valid;
++    assign stu_ld_v    = (state == L_IDLE) && is_load && cacheable && !exc && !replay && (done || ph_adv) &&
++                         (xdw || !fwd_hit);
++    assign stu_ld_line = paddr[55:6];
++    assign stu_ld_mask = 64'(bmask) << {paddr[5:3], 3'b000};
++    assign stu_st_v    = do_push && !push_unc;
++    assign stu_st_line = push_pa[55:6];
++    assign stu_st_mask = 64'(push_mask) << {push_pa[5:3], 3'b000};
++
+     // =====================================================================
+     // Interface dmem: store buffer tem prioridade; leituras só com SB vazio
+     // =====================================================================
+diff -ru a/rtl/backend/supernova_rename.sv b/rtl/backend/supernova_rename.sv
+--- a/rtl/backend/supernova_rename.sv
++++ b/rtl/backend/supernova_rename.sv
+@@ -57,7 +57,18 @@
+     // ---------------- recuperação ----------------
+     input  wire                         br_recover,
+     input  wire  [CKW-1:0]              br_ck,
+-    input  wire                         flush_all
++    input  wire                         flush_all,
++
++    // ---------------- STU ----------------
++    // O contexto especulativo usa um segundo mapa efetivado que nasce vazio (tudo em
++    // p0): só os registradores recebidos ou escritos ocupam o PRF. O mapa do hart
++    // fica guardado com seus registradores físicos e volta intacto em 'drop'.
++    input  wire                         stu_grab, stu_drop,
++    input  wire  [1:0][5:0]             stu_ra,     // leitura de contexto
++    output preg_t [1:0]                 stu_rp,
++    input  wire  [1:0]                  stu_we,     // escrita de contexto (pipeline vazio)
++    input  wire  [1:0][5:0]             stu_wa,
++    output preg_t [1:0]                 stu_wp
+ );
+     // =====================================================================
+     // Estado
+@@ -71,6 +82,14 @@
+     logic [NPREG-1:0]  ck_alloc [NCK];
+     logic [CKW:0]      ck_head, ck_tail;     // com bit de volta
+ 
++    preg_t             crat_o  [NARCH];      // STU: contexto do próprio hart
++    logic [NPREG-1:0]  cfree_o;
++    always_comb
++        for (int p = 0; p < 2; p++) begin
++            stu_rp[p] = crat[stu_ra[p]];
++            stu_wp[p] = (crat[stu_wa[p]] == '0 && stu_wa[p] != '0) ? fl_pick[p] : crat[stu_wa[p]];
++        end
++
+     assign ck_free_cnt = (CKW+1)'(NCK) - (ck_tail - ck_head);
+ 
+     // =====================================================================
+@@ -182,6 +201,14 @@
+                     if (cm_rd_en[k] && cm_rd_en[j] && cm_rd[k] == cm_rd[j])
+                         crat[cm_rd[k]] <= cm_pd[j];
+             ck_head <= ck_head + (CKW+1)'(cm_ck_n);
++            for (int p = 0; p < 2; p++)
++                if (stu_we[p]) begin
++                    crat[stu_wa[p]] <= stu_wp[p];
++                    rat[stu_wa[p]]  <= stu_wp[p];
++                    nfree[stu_wp[p]]  = 1'b0;
++                    ncfree[stu_wp[p]] = 1'b0;
++                end
++            nfree[0] = 1'b0; ncfree[0] = 1'b0;         // p0 nunca é liberado
+ 
+             // ---------------- wakeup ----------------
+             for (int i = 0; i < NWK; i++) if (wk_v[i]) ready_v[wk_p[i]] <= 1'b1;
+@@ -246,6 +273,16 @@
+                 free_v <= nfree;
+             end
+             cfree_v <= ncfree;
++            if (stu_grab) begin
++                cfree_o <= ncfree;
++                for (int a = 0; a < NARCH; a++) begin
++                    crat_o[a] <= crat[a]; crat[a] <= '0; rat[a] <= '0;
++                end
++            end
++            if (stu_drop) begin
++                cfree_v <= cfree_o; free_v <= cfree_o;
++                for (int a = 0; a < NARCH; a++) begin crat[a] <= crat_o[a]; rat[a] <= crat_o[a]; end
++            end
+         end
+     end
+ 
+diff -ru a/rtl/cluster/supernova_interconnect.sv b/rtl/cluster/supernova_interconnect.sv
+--- a/rtl/cluster/supernova_interconnect.sv
++++ b/rtl/cluster/supernova_interconnect.sv
+@@ -55,6 +55,7 @@
+     // invalidações para as L1D
+     output logic [NC-1:0]           inv_valid,
+     output logic [49:0]             inv_line,
++    input  wire  [NC-1:0]           rsv_clr,    // STU: hart emprestado perde a reserva LR
+ 
+     // ---------------- memória ----------------
+     output logic                    mem_req,
+@@ -189,6 +190,8 @@
+                 for (int c = 0; c < NC; c++)
+                     if (CW'(c) != cur_core && rsv_a[c][55:6] == c_addr[55:6]) rsv_v[c] <= 1'b0;
+ 
++            for (int c = 0; c < NC; c++) if (rsv_clr[c]) rsv_v[c] <= 1'b0;
++
+             case (state)
+                 X_IDLE: if (sel_v) begin
+                     int core;
+diff -ru a/rtl/common/supernova_pkg.sv b/rtl/common/supernova_pkg.sv
+--- a/rtl/common/supernova_pkg.sv
++++ b/rtl/common/supernova_pkg.sv
+@@ -60,6 +60,9 @@
+     };
+     parameter int L2_LINE_SIZE  = 64;
+ 
++    // contexto de privilégio/tradução que os 2 núcleos precisam ter igual (STU)
++    parameter int STU_CTX_W = 2 + 64 + 3 + 1 + 1 + 1 + 3 + 16*8 + 16*54;
++
+     typedef logic [XLEN-1:0]        xreg_t;
+     typedef logic [FLEN-1:0]        freg_t;
+     typedef logic [PADDR_WIDTH-1:0] paddr_t;
+diff -ru a/rtl/core/supernova_core.sv b/rtl/core/supernova_core.sv
+--- a/rtl/core/supernova_core.sv
++++ b/rtl/core/supernova_core.sv
+@@ -92,7 +92,13 @@
+     output logic [4:0]                trace_trap_cause,
+     output logic [63:0]               trace_trap_epc,
+     output logic [63:0]               trace_trap_tval,
+-    output logic [1:0]                trace_priv
++    output logic [1:0]                trace_priv,
++
++    // ---------------- STU (Speculative Threading Unit) ----------------
++    input  stu_pkg::core_ctl_t        stu_ctl,
++    output stu_pkg::core_sts_t        stu_sts,
++    output logic [STU_CTX_W-1:0]      stu_ctx,
++    output logic                      stu_ctx_plain
+ );
+ 
+     assign dmem_upgrade   = 1'b0;
+@@ -161,6 +167,28 @@
+     logic        st_quiet;
+     logic        sfence_commit;
+ 
++    // =====================================================================
++    // STU: estado do núcleo
++    //   frozen: ROB vazio e despacho parado, em fronteira de instrução
++    //   spec  : executando como worker, com o segundo mapa de registradores
++    // =====================================================================
++    logic        stu_frozen, stu_spec, stu_exc;
++    logic [63:0] stu_npc;          // próximo PC arquitetural
++    logic [63:0] stu_npc_n;        // idem, depois do commit deste ciclo
++    logic [63:0] stu_saved_pc;     // PC do WFI interrompido pela STU
++    logic [15:0] stu_cnt;
++    logic        stu_stop, stu_block, stu_arrive, stu_deny, stu_deny_q;
++    logic [63:0] stu_stop_pc;
++    logic        lsu_st_quiet, csr_irq_pending;
++    logic        stu_go_redirect;
++    logic [COMMIT_W-1:0][63:0] cm_npc;
++    preg_t [1:0] stu_rp, stu_wp;
++    logic  [1:0] stu_we;
++    assign st_quiet        = lsu_st_quiet && stu_ctl.wbuf_empty;
++    assign irq_pending     = csr_irq_pending && !stu_spec;
++    assign stu_go_redirect = stu_ctl.go && stu_frozen && (stu_ctl.go_pc != stu_npc);
++    assign stu_we          = stu_frozen ? stu_ctl.rf_we : 2'b00;
++
+     // ROB: ponteiros com bit de volta
+     logic [ROB_W:0] rob_head_p, rob_tail_p;
+     rob_idx_t       rob_head;
+@@ -546,7 +574,7 @@
+                 (n_fp  <= int'(iqf_free)) &&
+                 (n_st  <= int'(sq_free)) &&
+                 (ser_disp(dq_u[0]) ? (rob_count == '0) : !ser_pend);
+-        rn_fire = rn_ok && !flush_all && !br_kill;
++        rn_fire = rn_ok && !flush_all && !br_kill && !stu_frozen;
+     end
+ 
+     supernova_rename u_rename (
+@@ -558,7 +586,9 @@
+         .free_cnt(pr_free), .ck_free_cnt(ck_free),
+         .wk_v, .wk_p,
+         .cm_rd_en(cm_rd_en), .cm_rd(cm_rd), .cm_pd(cm_pd), .cm_pold(cm_pold), .cm_ck_n(cm_ck_n),
+-        .br_recover(br_kill && !flush_all), .br_ck, .flush_all
++        .br_recover(br_kill && !flush_all), .br_ck, .flush_all,
++        .stu_grab(stu_ctl.grab), .stu_drop(stu_ctl.drop), .stu_ra(stu_ctl.rf_ra), .stu_rp,
++        .stu_we, .stu_wa(stu_ctl.rf_wa), .stu_wp
+     );
+ 
+     // uops para as filas de emissão
+@@ -599,6 +629,10 @@
+         logic           has_ck, is_store;
+         logic           ras_push, ras_pop;
+         logic [NTRIG-1:0][1:0] trig_hit;
++        // STU: fontes e forma de redução, para a tabela de classes
++        logic           rs1_en, rs2_en, rs3_en, rs1_fp, rs2_fp;
++        logic [4:0]     rs1, rs2, rs3;
++        stu_pkg::red_op_t red;
+     } rob_s_t;
+ 
+     rob_s_t     rob_s    [ROB_N];
+@@ -611,6 +645,23 @@
+     logic [4:0] rob_ff   [ROB_N];
+     logic [NTRIG-1:0][1:0] rob_ltrig [ROB_N];
+ 
++    // STU: instrução da forma rd = rd op x (min/max exigiriam Zbb)
++    function automatic stu_pkg::red_op_t red_of(input uop_t u);
++        logic l, r;
++        l = (u.rs1 == u.rd) && !(u.rs2_en && u.rs2 == u.rd);
++        r = (u.rs1 != u.rd) && u.rs2_en && u.rs2 == u.rd;
++        red_of = stu_pkg::RED_NONE;
++        if (u.fu == FU_ALU && u.rd_en && !u.op_a_pc && !u.op_a_zero)
++            case (u.alu_op)
++                ALU_ADD: if (l || r) red_of = u.word ? stu_pkg::RED_ADDW : stu_pkg::RED_ADD;
++                ALU_SUB: if (l)      red_of = u.word ? stu_pkg::RED_ADDW : stu_pkg::RED_ADD;
++                ALU_AND: if (l || r) red_of = stu_pkg::RED_AND;
++                ALU_OR:  if (l || r) red_of = stu_pkg::RED_OR;
++                ALU_XOR: if (l || r) red_of = stu_pkg::RED_XOR;
++                default: ;
++            endcase
++    endfunction
++
+     // uop serializada em voo (uma por vez)
+     uop_t  ser_u;
+     preg_t ser_ps1, ser_ps2, ser_pd;
+@@ -907,7 +958,10 @@
+         .trig_mie(st_mie), .trig_sie(st_sie), .trig_deleg(deleg_bp),
+         .sq_alloc_n, .sq_tail, .sq_head, .sq_free, .sq_unk_dist,
+         .sq_rollback(sq_rb), .sq_rollback_tail(sq_rb_tail), .sq_flush(flush_all),
+-        .sq_commit_n, .sq_pop, .st_quiet,
++        .sq_commit_n, .sq_pop, .st_quiet(lsu_st_quiet),
++        .stu_spec, .stu_deny, .stu_quiet(stu_sts.quiet),
++        .stu_ld_v(stu_sts.ld_v), .stu_ld_line(stu_sts.ld_line), .stu_ld_mask(stu_sts.ld_mask),
++        .stu_st_v(stu_sts.st_v), .stu_st_line(stu_sts.st_line), .stu_st_mask(stu_sts.st_mask),
+         .satp, .priv, .mprv, .mpp, .sum, .mxr, .sf_valid(sfence_commit), .sf_va(sf_va), .sf_vpn(sf_vpn), .sf_asid(sf_asid), .sf_asid_val(sf_asid_val), .pmpcfg, .pmp_lo, .pmp_hi, .pmp_any_locked,
+         .ptw_req(ptw_req_d), .ptw_vpn(ptw_vpn_d), .ptw_gnt(!ptw_busy),
+         .ptw_resp_valid, .ptw_resp_for_d, .ptw_resp_vpn, .ptw_resp_asid, .ptw_resp_page_fault,
+@@ -955,6 +1009,11 @@
+         wb_v[P_CSR] = csr_wr && ser_u.rd_en;
+         wb_p[P_CSR] = ser_pd;
+         wb_d[P_CSR] = csr_rdata;
++        // STU: contexto escrito pelas portas das ALUs, ociosas com o pipeline vazio
++        for (int p = 0; p < 2; p++)
++            if (stu_we[p]) begin
++                wb_v[p] = 1'b1; wb_p[p] = stu_wp[p]; wb_d[p] = stu_ctl.rf_wd[p];
++            end
+ 
+         // wakeup: ALUs na seleção, MUL no RR, demais no WB
+         for (int s = 0; s < 3; s++) begin
+@@ -992,11 +1051,34 @@
+     logic        exc_head;
+     logic [63:0] ser_a, ser_b;     // operandos da uop serializada (PRF)
+ 
+-    assign ser_a = (ser_ps1 == '0) ? 64'd0 : prf[ser_ps1];
+-    assign ser_b = (ser_ps2 == '0) ? 64'd0 : prf[ser_ps2];
++    // com o núcleo congelado estas portas de leitura servem à cópia de contexto
++    preg_t       ser_r1, ser_r2;
++    assign ser_r1 = stu_frozen ? stu_rp[0] : ser_ps1;
++    assign ser_r2 = stu_frozen ? stu_rp[1] : ser_ps2;
++    assign ser_a = (ser_r1 == '0) ? 64'd0 : prf[ser_r1];
++    assign ser_b = (ser_r2 == '0) ? 64'd0 : prf[ser_r2];
++
++    // STU: próximo PC de cada instrução = PC da seguinte, no ROB ou no registrador de
++    // decode. Um desvio cuja sucessora ainda não chegou espera para efetivar.
++    logic [COMMIT_W-1:0] cm_cf, cm_tk, cm_npc_ok;
++    always_comb
++        for (int k = 0; k < COMMIT_W; k++) begin
++            logic [63:0] seq;
++            rob_idx_t e;
++            e = rob_head + rob_idx_t'(k);
++            seq = rob_s[e].pc + (rob_s[e].is_rvc ? 64'd2 : 64'd4);
++            cm_cf[k]     = (rob_s[e].fu == FU_BRANCH) || (rob_s[e].fu == FU_JAL) || (rob_s[e].fu == FU_JALR);
++            cm_npc_ok[k] = 1'b1;
++            cm_npc[k]    = seq;
++            if (cm_cf[k]) begin
++                if ((ROB_W+1)'(k + 1) < rob_count) cm_npc[k] = rob_s[e + rob_idx_t'(1)].pc;
++                else begin cm_npc[k] = dq_u[0].pc; cm_npc_ok[k] = dq_v[0]; end
++            end
++            cm_tk[k] = cm_cf[k] && (cm_npc[k] != seq);
++        end
+ 
+     always_comb begin
+-        logic stop, ras_used;
++        logic stop, ras_used, tk_used;
+         rob_idx_t h;
+         logic [63:0] nxt;
+         trap_valid = 1'b0; trap_intr = 1'b0; trap_cause = '0; trap_epc = '0; trap_tval = '0;
+@@ -1008,13 +1090,19 @@
+         cm_v = '0;
+         stop = 1'b0;
+         ras_used = 1'b0;
++        tk_used = 1'b0;
++        stu_stop = 1'b0; stu_block = 1'b0; stu_arrive = 1'b0; stu_stop_pc = stu_npc; stu_npc_n = stu_npc;
+ 
+         for (int k = 0; k < COMMIT_W; k++) cm_idx[k] = rob_head + rob_idx_t'(k);
+         h   = rob_head;
+         nxt = rob_s[h].pc + (rob_s[h].is_rvc ? 64'd2 : 64'd4);
+ 
+         if (rob_count != '0) begin
+-            if (irq_pending && !rob_side[h] && !lsu_inflight) begin
++            if (stu_spec && (stu_deny_q || (rob_done[h] && (rob_exc[h] || rob_s[h].fu == FU_CSR || rob_s[h].fu == FU_SYS)))) begin
++                // worker: exceção, MMIO ou instrução de nível 0 não executa; para antes dela
++                stu_block = 1'b1; stu_stop = 1'b1; stu_stop_pc = rob_s[h].pc;
++                stop = 1'b1;
++            end else if (irq_pending && !rob_side[h] && !lsu_inflight) begin
+                 trap_valid = 1'b1; trap_intr = 1'b1; trap_cause = irq_cause;
+                 trap_epc = rob_s[h].pc; trap_tval = '0;
+                 stop = 1'b1;
+@@ -1069,15 +1157,34 @@
+                     else if (k > 0 && (rob_s[e].fu == FU_CSR || rob_s[e].fu == FU_SYS)) stop = 1'b1;
+                     else if (k > 0 && irq_pending) stop = 1'b1;
+                     else if ((rob_s[e].ras_push || rob_s[e].ras_pop) && ras_used) stop = 1'b1;
++                    else if (!cm_npc_ok[k] || (cm_tk[k] && tk_used)) stop = 1'b1;
+                     else begin
+                         cm_v[k] = 1'b1;
+                         if (rob_s[e].ras_push || rob_s[e].ras_pop) ras_used = 1'b1;
+                         if (rob_bpa[e]) stop = 1'b1;
++                        tk_used = tk_used | cm_tk[k];
++                        if (cm_cf[k]) begin
++                            if (stu_ctl.head_v && cm_npc[k] == stu_ctl.head) begin
++                                stu_arrive = 1'b1;
++                                if (stu_ctl.stop_en && stu_cnt == '0 && !rob_bpa[e]) begin
++                                    stu_stop = 1'b1; stu_stop_pc = cm_npc[k]; stop = 1'b1;
++                                end
++                            end else if (stu_spec && stu_ctl.exit_stop && rob_s[e].pc == stu_ctl.bpc) begin
++                                stu_stop = 1'b1; stu_stop_pc = cm_npc[k]; stop = 1'b1;
++                            end
++                        end
+                     end
+                 end
+             end
+         end
+ 
++        for (int k = 0; k < COMMIT_W; k++) if (cm_v[k]) stu_npc_n = cm_npc[k];
++        // parada pedida: na fronteira em que o commit deste ciclo terminar
++        if (stu_spec && stu_ctl.halt && !stu_frozen && !stu_stop && !lsu_inflight &&
++            !(rob_count != '0 && cm_v == '0 && rob_side[h])) begin
++            stu_stop = 1'b1; stu_stop_pc = stu_npc_n;
++        end
++
+         // trigger com temporização "após": a instrução efetiva e o trap ocorre na seguinte
+         if (!trap_valid) begin
+             for (int k = 0; k < COMMIT_W; k++) begin
+@@ -1092,8 +1199,11 @@
+             end
+         end
+ 
+-        flush_all = trap_valid || serial_flush || do_mret || do_sret;
+-        flush_pc  = trap_valid ? trap_target : (do_mret || do_sret) ? xret_target : serial_pc;
++        flush_all = trap_valid || serial_flush || do_mret || do_sret ||
++                    stu_stop || stu_ctl.grab || stu_ctl.drop || stu_go_redirect;
++        flush_pc  = stu_ctl.grab ? rob_s[h].pc : stu_ctl.drop ? stu_saved_pc :
++                    stu_go_redirect ? stu_ctl.go_pc : stu_stop ? stu_stop_pc :
++                    trap_valid ? trap_target : (do_mret || do_sret) ? xret_target : serial_pc;
+     end
+ 
+     // efeitos do commit
+@@ -1139,21 +1249,25 @@
+     assign icache_inval  = fencei_commit;
+ 
+     logic        fp_dirty;
+-    logic [4:0]  fflags_set;
++    logic [4:0]  fflags_set, fflags_now;
++    logic        fp_dirty_now;
+     logic [2:0]  n_commit;
+     always_comb begin
+-        fp_dirty   = 1'b0;
+-        fflags_set = '0;
++        fp_dirty_now = 1'b0;
++        fflags_now   = '0;
+         n_commit   = '0;
+         for (int k = 0; k < COMMIT_W; k++) begin
+             rob_idx_t e;
+             e = cm_idx[k];
+             if (cm_v[k]) begin
+                 n_commit = n_commit + 1'b1;
+-                if (rob_s[e].rd_en && rob_s[e].rd_fp) fp_dirty = 1'b1;
+-                if (rob_s[e].fu == FU_FPU) fflags_set = fflags_set | rob_ff[e];
++                if (rob_s[e].rd_en && rob_s[e].rd_fp) fp_dirty_now = 1'b1;
++                if (rob_s[e].fu == FU_FPU) fflags_now = fflags_now | rob_ff[e];
+             end
+         end
++        // o worker não altera os próprios CSRs: as flags vão para o mestre no COMMIT
++        fp_dirty   = (fp_dirty_now && !stu_spec) || stu_ctl.fp_dirty;
++        fflags_set = (stu_spec ? 5'd0 : fflags_now) | stu_ctl.fflags;
+     end
+ 
+     supernova_csr #(.HART_ID(HART_ID)) u_csr (
+@@ -1163,11 +1277,11 @@
+         .csr_rdata, .csr_illegal,
+         .trap_valid, .trap_intr, .trap_cause, .trap_epc, .trap_tval, .trap_target,
+         .mret(do_mret), .sret(do_sret), .xret_target,
+-        .instret_inc(n_commit),
++        .instret_inc(stu_spec ? 3'd0 : n_commit),
+         .fp_dirty, .fflags_set,
+         .irq_mtip(timer_irq), .irq_msip(software_irq), .irq_meip(external_irq),
+         .irq_seip(s_external_irq), .mtime,
+-        .irq_pending, .irq_cause, .wfi_wake,
++        .irq_pending(csr_irq_pending), .irq_cause, .wfi_wake,
+         .priv, .satp, .mprv, .mpp, .sum, .mxr, .tvm, .tw, .tsr, .fs, .frm,
+         .pmpcfg, .pmpaddr, .pmp_lo, .pmp_hi, .pmp_any_locked,
+         .trig, .mie_out(st_mie), .sie_out(st_sie), .deleg_bp, .trig_hit_we, .trig_hit_val,
+@@ -1231,6 +1345,10 @@
+                         s.ras_push = (u.fu == FU_JAL || u.fu == FU_JALR) && is_link(u.rd);
+                         s.ras_pop  = rn_e[k].ras_ret;
+                         s.trig_hit = u.trig_hit;
++                        s.rs1_en = u.rs1_en; s.rs2_en = u.rs2_en; s.rs3_en = u.rs3_en;
++                        s.rs1_fp = u.rs1_fp; s.rs2_fp = u.rs2_fp;
++                        s.rs1 = u.rs1; s.rs2 = u.rs2; s.rs3 = u.rs3;
++                        s.red = red_of(u);
+                         rob_s[e]     <= s;
+                         rob_done[e]  <= rn_none[k];
+                         rob_exc[e]   <= u.exc;
+@@ -1351,6 +1469,82 @@
+     end
+ 
+     // =====================================================================
++    // STU: controle e observação
++    // =====================================================================
++    always_ff @(posedge clk or negedge rst_n) begin
++        if (!rst_n) begin
++            stu_frozen <= 1'b0; stu_spec <= 1'b0; stu_exc <= 1'b0; stu_deny_q <= 1'b0;
++            stu_npc <= '0; stu_saved_pc <= '0; stu_cnt <= '0;
++        end else begin
++            stu_deny_q <= stu_deny && m_v && !m_kill && (m_u.rob == rob_head) && (rob_count != '0);
++            if (stu_arrive && stu_cnt != '0) stu_cnt <= stu_cnt - 1'b1;
++            if (!stu_ctl.stop_en && !stu_spec) stu_cnt <= '0;   // sobra de uma época desfeita
++            stu_npc <= stu_npc_n;
++            if (stu_stop) begin
++                stu_frozen <= 1'b1;
++                stu_npc    <= stu_stop_pc;
++                stu_exc    <= stu_block;
++            end
++            if (stu_ctl.go && stu_frozen) begin
++                stu_frozen <= 1'b0;
++                stu_npc    <= stu_ctl.go_pc;
++                stu_cnt    <= stu_ctl.go_cnt;
++                stu_exc    <= 1'b0;
++            end
++            if (stu_ctl.grab) begin
++                stu_frozen <= 1'b1; stu_spec <= 1'b1; stu_exc <= 1'b0;
++                stu_saved_pc <= rob_s[rob_head].pc;
++                stu_npc      <= rob_s[rob_head].pc;
++            end
++            if (stu_ctl.drop) begin
++                stu_frozen <= 1'b0; stu_spec <= 1'b0;
++            end
++        end
++    end
++
++    always_comb begin
++        for (int k = 0; k < COMMIT_W; k++) begin
++            rob_s_t r;
++            r = rob_s[cm_idx[k]];
++            stu_sts.tap[k].valid   = cm_v[k];
++            stu_sts.tap[k].pc      = r.pc;
++            stu_sts.tap[k].npc     = cm_npc[k];
++            stu_sts.tap[k].instr   = r.instr;
++            stu_sts.tap[k].loop_cf = (r.fu == FU_BRANCH) || (r.fu == FU_JAL && !r.rd_en);
++            stu_sts.tap[k].rd_en   = r.rd_en;
++            stu_sts.tap[k].rd_fp   = r.rd_fp;
++            stu_sts.tap[k].rd      = r.rd;
++            stu_sts.tap[k].rd_val  = stu_pkg::SW'((r.pd   == '0) ? 64'd0 : prf[r.pd]);
++            stu_sts.tap[k].rd_old  = stu_pkg::SW'((r.pold == '0) ? 64'd0 : prf[r.pold]);
++            stu_sts.tap[k].rs1_en  = r.rs1_en;
++            stu_sts.tap[k].rs2_en  = r.rs2_en;
++            stu_sts.tap[k].rs3_en  = r.rs3_en;
++            stu_sts.tap[k].rs1_fp  = r.rs1_fp;
++            stu_sts.tap[k].rs2_fp  = r.rs2_fp;
++            stu_sts.tap[k].rs1     = r.rs1;
++            stu_sts.tap[k].rs2     = r.rs2;
++            stu_sts.tap[k].rs3     = r.rs3;
++            stu_sts.tap[k].red     = r.red;
++        end
++        stu_sts.rf_rd[0] = ser_a;
++        stu_sts.rf_rd[1] = ser_b;
++        stu_sts.frozen = stu_frozen;
++        stu_sts.spec   = stu_spec;
++        stu_sts.pc     = stu_npc;
++        stu_sts.exc    = stu_exc;
++        stu_sts.idle   = (rob_count != '0) && rob_done[rob_head] && !rob_exc[rob_head] &&
++                         rob_s[rob_head].fu == FU_SYS && ser_u.sys == SYS_WFI &&
++                         !wfi_wake && !stu_spec && stu_sts.quiet;
++        stu_sts.wake   = wfi_wake;
++        stu_sts.irq    = csr_irq_pending;
++        stu_sts.trap   = trap_valid;
++        stu_sts.fflags = stu_spec ? fflags_now : 5'd0;
++        stu_ctx = {priv, satp, mprv, mprv ? mpp : 2'b00, sum, mxr, fs != 2'b00, frm, pmpcfg, pmpaddr};
++        stu_ctx_plain = 1'b1;
++        for (int i = 0; i < NTRIG; i++) if (trig[i].valid) stu_ctx_plain = 1'b0;
++    end
++
++    // =====================================================================
+     // Trace
+     // =====================================================================
+     always_comb begin

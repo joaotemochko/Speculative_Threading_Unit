@@ -1,187 +1,169 @@
-`include "stu_pkg.sv"
-
 `timescale 1ns/1ps
+`default_nettype none
 
 /**
- * @module stu_top
- * @brief O módulo de topo da STU (Unidade de Threading Especulativo).
+ * @module stu_context_manager
+ * @brief Envia o contexto por classe no fork e compõe os registradores no commit.
  *
- * @details Este módulo instancia e conecta os 5 componentes principais:
- * 1. stu_safety_filter (O Diretor)
- * 2. stu_fork_controller (O Cérebro)
- * 3. stu_memory_tracker (O Espião)
- * 4. stu_validator (O Juiz)
- * 5. stu_context_manager (O Copiador)
- *
- * MODIFICAÇÃO (Linux): As interfaces foram atualizadas para
- * suportar Endereços Físicos (PAs), Exceções e Cópia de Contexto.
+ * Passadas de 2 registradores por ciclo, com o(s) núcleo(s) congelado(s):
+ *   VERIFY  todo Stride tem que ter valor final do head == valor previsto.
+ *   COPY    na junção calcula o valor final F e o escreve no head:
+ *             Reduction -> r_head op r_spec;  outro escrito -> r_spec;  senão r_head.
+ *           No fork escreve no especulativo:
+ *             Stride -> F + K*stride;  Reduction -> identidade;  Invariant -> F.
+ *           Junção e novo fork cabem na mesma passada.
+ * Só trafega o que saiu de sincronia: um Invariant é enviado uma vez por entrada
+ * no laço. Com compose_en=0 copia o banco inteiro (ablação do README).
  */
-module stu_top #(
-  parameter int BLOCK_SIZE = 4,
-  parameter int NUM_CORES_L1_SPLIT = 2,
-  parameter int READ_SET_DEPTH = 16,
-  parameter int HPT_DEPTH = 64
-)(
-  input  logic clk,
-  input  logic rst,
+module stu_context_manager (
+  input  wire                        clk,
+  input  wire                        rst,
+  input  wire                        compose_en_in,
+  input  stu_pkg::commit_tap_t [stu_pkg::TW-1:0] h_tap_in,
+  input  stu_pkg::commit_tap_t [stu_pkg::TW-1:0] s_tap_in,
 
-  // --- Entradas do Front-End (VAs) ---
-  input  stu_pkg::addr_t   pc_in,
-  input  stu_pkg::instr_t  [BLOCK_SIZE-1:0] block_in,
-  input  logic             block_valid_in,
+  input  wire                        bank_clr_in,              // banco especulativo recém-criado
+  input  wire                        verify_start_in, copy_start_in,
+  input  wire                        copy_join_in, copy_fork_in,
+  input  wire  [stu_pkg::KW-1:0]     k_log_in,
+  output logic                       busy_out, verify_ok_out,
+  output logic [63:0]                desync_out,
+  output logic [1:0]                 sent_out, merged_out,     // contagem por ciclo
 
-  // --- Entradas dos Núcleos (Monitoramento) ---
-  input  logic [stu_pkg::NUM_CORES-1:0] core_busy_in,
-  
-  // Barramento de Endereço Físico (PAs) (Pós-MMU)
-  input  stu_pkg::addr_t   [stu_pkg::NUM_CORES-1:0] core_mem_pa_in,
-  input  logic             [stu_pkg::NUM_CORES-1:0] core_mem_is_store_in,
-  input  logic             [stu_pkg::NUM_CORES-1:0] core_mem_valid_in,
-  
-  // Sinais de "Pronto" (dos núcleos)
-  input  logic             master_task_done_in,
-  input  logic [stu_pkg::NUM_CORES-1:0] spec_task_done_in,
-  
-  // Sinais de Exceção (dos núcleos)
-  input  logic [stu_pkg::NUM_CORES-1:0] spec_exception_in,
-  
-  // --- NOVO: Barramento de Cópia de Contexto (E/S dos Núcleos) ---
-  input  stu_pkg::reg_width_t core_copy_data_in,
-  output logic [4:0]       core_copy_read_addr_out,
-  output logic [4:0]       core_copy_write_addr_out,
-  output logic [stu_pkg::NUM_CORES-1:0] core_copy_write_en_out,
-  output stu_pkg::reg_width_t core_copy_data_out,
+  input  stu_pkg::reg_class_t [63:0] class_in,                 // para o próximo fork
+  input  stu_pkg::red_op_t    [31:0] op_in,
+  input  stu_pkg::stride_t    [31:0] stride_in,
+  input  stu_pkg::reg_class_t [63:0] ep_class_in,              // da época que termina
+  input  stu_pkg::red_op_t    [31:0] ep_op_in,
+  input  wire  [63:0]                written_in,
 
-
-  // --- Saídas de Controle (Para os Núcleos/SoC) ---
-  
-  // Nível 1 (Conservador)
-  output logic [stu_pkg::NUM_CORES-1:0] l1_dispatch_valid_out, 
-  output stu_pkg::instr_t [stu_pkg::NUM_CORES-1:0]
-                           [BLOCK_SIZE/NUM_CORES_L1_SPLIT-1:0] l1_dispatch_data_out,
-
-  // Nível 2 (Otimista)
-  output stu_pkg::addr_t     l2_spec_pc_out,
-  output stu_pkg::core_id_t  l2_spec_core_id_out,
-  output logic               l2_spec_start_out,
-  
-  // Saídas de Veredito (L2)
-  output logic [stu_pkg::NUM_CORES-1:0] squash_out,
-  output logic [stu_pkg::NUM_CORES-1:0] commit_out
+  output stu_pkg::ridx_t [1:0]       rf_ra_out,
+  input  stu_pkg::reg_t  [1:0]       h_rd_in, s_rd_in,
+  output logic [1:0]                 h_we_out, s_we_out,
+  output stu_pkg::ridx_t [1:0]       rf_wa_out,
+  output stu_pkg::reg_t  [1:0]       h_wd_out, s_wd_out
 );
+  import stu_pkg::*;
 
-  // --- Fios Internos (Conectando os 5 Módulos) ---
+  reg_t        pred [32];
+  logic [63:0] desync, todo, todo_n;
+  logic        is_verify, is_join, is_fork;
+  assign desync_out = desync;
 
-  stu_pkg::spec_level_t spec_level;
+  for (genvar r = 0; r < 32; r++) begin : g_pred
+    logic [1:0] we;
+    assign we = {s_we_out[1] && rf_wa_out[1] == 6'(r), s_we_out[0] && rf_wa_out[0] == 6'(r)};
+    always_ff @(posedge clk) if (|we) pred[r] <= we[1] ? s_wd_out[1] : s_wd_out[0];
+  end
 
-  stu_pkg::core_id_t  master_core_id;
-  stu_pkg::core_id_t  l2_spec_core_id;
-  logic               l2_spec_task_active;
+  logic [63:0] send, stride_set;
+  always_comb
+    for (int r = 0; r < 64; r++) begin
+      stride_set[r] = (ep_class_in[r] == CLS_STRIDE);
+      case (class_in[r])
+        CLS_INVARIANT:           send[r] = desync[r];
+        CLS_STRIDE, CLS_OPAQUE:  send[r] = desync[r] || (r < 32 && stride_in[r[4:0]] != '0);
+        CLS_REDUCTION:           send[r] = 1'b1;
+        default:                 send[r] = 1'b0;
+      endcase
+      if (!compose_en_in) send[r] = (r != 0);
+    end
 
-  logic               violation;
+  // 2 registradores por ciclo: o menor e o maior pendentes
+  logic  [1:0] pick_v, p_v;
+  ridx_t [1:0] pick, p_r;
+  always_comb begin
+    pick = '0;
+    for (int r = 63; r >= 0; r--) if (todo[r]) pick[0] = ridx_t'(r);
+    for (int r = 0; r < 64; r++)  if (todo[r]) pick[1] = ridx_t'(r);
+    pick_v[0] = (todo != '0);
+    pick_v[1] = (todo != '0) && (pick[1] != pick[0]);
+    todo_n = todo;
+    for (int r = 0; r < 64; r++) if (pick[0] == ridx_t'(r) || pick[1] == ridx_t'(r)) todo_n[r] = 1'b0;
+  end
+  assign rf_ra_out = p_r;
 
-  logic [stu_pkg::NUM_CORES-1:0] squash_signals;
-  logic [stu_pkg::NUM_CORES-1:0] commit_signals;
-  
-  // Fios de Handshake de Cópia de Contexto (L2)
-  logic               l2_context_copy_start;
-  logic               l2_context_copy_done;
+  logic  [1:0] q_v, bad;
+  ridx_t [1:0] q_r;
+  reg_t  [1:0] q_h, q_s, fin, nxt;
+  // 4 estágios: escolha (p) -> leitura (q) -> valor final e parcela do stride (w) -> soma e escrita
+  logic  [1:0] w_v, w_hwe;
+  ridx_t [1:0] w_r;
+  reg_t  [1:0] w_fin, w_base, w_inc, base, inc;
+  always_ff @(posedge clk or posedge rst)
+    if (rst) begin
+      w_v <= '0; w_hwe <= '0; w_r <= '0; w_fin <= '0; w_base <= '0; w_inc <= '0;
+    end else begin
+      w_r <= q_r; w_fin <= fin; w_base <= base; w_inc <= inc;
+      for (int p = 0; p < 2; p++) begin
+        w_v[p]   <= q_v[p] && !is_verify;
+        w_hwe[p] <= q_v[p] && !is_verify && is_join && written_in[q_r[p]];
+      end
+    end
+  for (genvar p = 0; p < 2; p++) begin : g_w
+    assign nxt[p] = w_base[p] + w_inc[p];
+  end
+  assign rf_wa_out = w_r;
+  assign h_wd_out  = w_fin;
+  assign s_wd_out  = nxt;
+  assign h_we_out  = w_hwe;
+  assign s_we_out  = w_v;
+  assign busy_out  = (todo != '0) || (p_v != '0) || (q_v != '0) || (w_v != '0);
 
+  always_comb
+    for (int p = 0; p < 2; p++) begin
+      logic [4:0] i; logic xr;
+      i  = q_r[p][4:0];
+      xr = !q_r[p][5];
+      merged_out[p] = 1'b0;
+      sent_out[p]   = 1'b0;
+      fin[p] = q_h[p];
+      if (is_join && written_in[q_r[p]]) begin
+        fin[p] = q_s[p];
+        if (ep_class_in[q_r[p]] == CLS_REDUCTION) begin
+          fin[p] = red_merge(ep_op_in[i], q_h[p], q_s[p]);
+          merged_out[p] = q_v[p] && !is_verify;
+        end
+      end
+      base[p] = fin[p]; inc[p] = '0;
+      if (is_fork) begin
+        case (class_in[q_r[p]])
+          CLS_STRIDE, CLS_OPAQUE: if (xr) inc[p] = {{(REG_WIDTH-SW){stride_in[i][SW-1]}}, stride_in[i]} << k_log_in;
+          CLS_REDUCTION:          base[p] = red_identity(op_in[i]);
+          default: ;
+        endcase
+        sent_out[p] = q_v[p] && !is_verify && (!compose_en_in || class_in[q_r[p]] == CLS_INVARIANT ||
+                                               class_in[q_r[p]] == CLS_STRIDE || class_in[q_r[p]] == CLS_OPAQUE);
+      end
+      bad[p]      = q_v[p] && is_verify && (q_h[p] != pred[i]);
+    end
 
-  // --- 1. O Diretor (Filtro de Segurança) ---
-  stu_safety_filter #(
-    .BLOCK_SIZE(BLOCK_SIZE)
-  ) u_filter (
-    .clk(clk), .rst(rst),
-    .block_in(block_in),
-    .block_valid_in(block_valid_in),
-    .spec_level_out(spec_level) 
-  );
-
-  // --- 2. O Cérebro (Controlador de Fork) ---
-  stu_fork_controller #(
-    .BLOCK_SIZE(BLOCK_SIZE),
-    .NUM_CORES_L1_SPLIT(NUM_CORES_L1_SPLIT),
-    .HPT_DEPTH(HPT_DEPTH)
-  ) u_forker (
-    .clk(clk), .rst(rst),
-    
-    .pc_in(pc_in),
-    .block_in(block_in),
-    .block_valid_in(block_valid_in),
-    .spec_level_in(spec_level), 
-    .core_busy_in(core_busy_in),
-    .squash_in(squash_signals), 
-    .commit_in(commit_signals), 
-    .l2_context_copy_done_in(l2_context_copy_done), // Fio <- ContextMgr
-    
-    .master_core_id_out(master_core_id), 
-    
-    .l1_dispatch_valid_out(l1_dispatch_valid_out),
-    .l1_dispatch_data_out(l1_dispatch_data_out),
-    
-    .l2_spec_core_id_out(l2_spec_core_id),     
-    .l2_spec_pc_out(l2_spec_pc_out),           
-    .l2_spec_start_out(l2_spec_start_out),     
-    .l2_spec_task_active_out(l2_spec_task_active),
-    .l2_context_copy_start_out(l2_context_copy_start) // Fio -> ContextMgr
-  );
-  
-  assign l2_spec_core_id_out = l2_spec_core_id;
-
-  // --- 3. O Espião (Rastreador de Memória) ---
-  stu_memory_tracker #(
-    .READ_SET_DEPTH(READ_SET_DEPTH)
-  ) u_tracker (
-    .clk(clk), .rst(rst),
-    
-    .l2_spec_task_active_in(l2_spec_task_active), 
-    .master_core_id_in(master_core_id),         
-    .l2_spec_core_id_in(l2_spec_core_id),       
-    .core_mem_pa_in(core_mem_pa_in),
-    .core_mem_is_store_in(core_mem_is_store_in),
-    .core_mem_valid_in(core_mem_valid_in),
-    .squash_in(squash_signals), 
-    .commit_in(commit_signals), 
-    
-    .violation_out(violation) 
-  );
-
-  // --- 4. O Juiz (Validador) ---
-  stu_validator u_validator (
-    .clk(clk), .rst(rst),
-    
-    .l2_spec_task_active_in(l2_spec_task_active),     
-    .master_task_done_in(master_task_done_in),
-    .spec_task_done_in(spec_task_done_in[l2_spec_core_id]), 
-    .violation_in(violation),                         
-    .l2_spec_exception_in(spec_exception_in[l2_spec_core_id]),
-    
-    .squash_out(squash_signals[l2_spec_core_id]),
-    .commit_out(commit_signals[l2_spec_core_id])
-  );
-  
-  // --- 5. O Copiador (Gerenciador de Contexto) ---
-  stu_context_manager u_context_manager (
-    .clk(clk), .rst(rst),
-    
-    // Controle
-    .l2_context_copy_start_in(l2_context_copy_start), // Fio <- Forker
-    .master_core_id_in(master_core_id),           // Fio <- Forker
-    .l2_spec_core_id_in(l2_spec_core_id),         // Fio <- Forker
-    .squash_in(squash_signals),                   // Fio <- Validator
-    .l2_context_copy_done_out(l2_context_copy_done), // Fio -> Forker
-    
-    // Barramento de Dados (para os Núcleos)
-    .core_copy_read_addr_out(core_copy_read_addr_out),
-    .core_copy_write_addr_out(core_copy_write_addr_out),
-    .core_copy_write_en_out(core_copy_write_en_out),
-    .core_copy_data_out(core_copy_data_out),
-    .core_copy_data_in(core_copy_data_in)
-  );
-
-  // Roteia os sinais de squash/commit para o mundo exterior
-  assign squash_out = squash_signals;
-  assign commit_out = commit_signals;
+  always_ff @(posedge clk or posedge rst) begin
+    if (rst) begin
+      desync <= {{63{1'b1}}, 1'b0}; todo <= '0;
+      is_verify <= 1'b0; is_join <= 1'b0; is_fork <= 1'b0;
+      p_v <= '0; p_r <= '0; q_v <= '0; q_r <= '0; q_h <= '0; q_s <= '0; verify_ok_out <= 1'b0;
+    end else begin
+      p_v <= pick_v; p_r <= pick; q_v <= p_v; q_r <= p_r; q_h <= h_rd_in; q_s <= s_rd_in;
+      todo <= todo_n;
+      if (|bad) verify_ok_out <= 1'b0;
+      if (verify_start_in) begin
+        is_verify <= 1'b1; verify_ok_out <= 1'b1; todo <= stride_set;
+      end
+      if (copy_start_in) begin
+        is_verify <= 1'b0; is_join <= copy_join_in; is_fork <= copy_fork_in;
+        todo <= (copy_join_in ? written_in : 64'd0) | (copy_fork_in ? send : 64'd0);
+      end
+      for (int p = 0; p < 2; p++)
+        if (s_we_out[p]) begin
+          desync[w_r[p]] <= (nxt[p] != w_fin[p]);
+        end
+      for (int s = 0; s < TW; s++) begin
+        if (h_tap_in[s].valid && h_tap_in[s].rd_en) desync[{h_tap_in[s].rd_fp, h_tap_in[s].rd}] <= 1'b1;
+        if (s_tap_in[s].valid && s_tap_in[s].rd_en) desync[{s_tap_in[s].rd_fp, s_tap_in[s].rd}] <= 1'b1;
+      end
+      if (bank_clr_in) desync <= {{63{1'b1}}, 1'b0};
+    end
+  end
 
 endmodule

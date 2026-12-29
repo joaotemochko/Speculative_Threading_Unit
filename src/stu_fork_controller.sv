@@ -1,268 +1,218 @@
-`include "stu_pkg.sv"
-
 `timescale 1ns/1ps
+`default_nettype none
 
 /**
- * stu_fork_controller
- * O "Cérebro" Adaptativo da STU com Preditor de Histórico (HPT).
+ * @module stu_fork_controller
+ * @brief Conduz a época: decide o modo, faz o fork, a junção e o commit/squash.
  *
- * Esta FSM lê a decisão do 'stu_safety_filter' e decide
- * qual modo de paralelismo usar.
- *
+ *  MON    L0: um núcleo; observa.          ARM    pede ao head para parar no início da iteração.
+ *  SYNC   espera os dois núcleos quietos.  COPY   envia os registradores de entrada.
+ *  RUN    head roda K iterações; o especulativo, as seguintes.
+ *  JOIN   head chegou à fronteira; espera seus stores ficarem visíveis.
+ *  VERIFY compara os strides.              WAITS  espera o especulativo parar numa fronteira.
+ *  MERGE  compõe os registradores e, se der, já faz o próximo fork.
+ *  SQUASH descarta; o head segue de onde está.
  */
-module stu_fork_controller #(
-  parameter int BLOCK_SIZE = 4,
-  parameter int NUM_CORES_L1_SPLIT = 2,
-  parameter int HPT_DEPTH = 64,
-  parameter int HPT_ADDR_BITS = 6
-)(
-  input  logic clk,
-  input  logic rst,
+module stu_fork_controller (
+  input  wire                      clk,
+  input  wire                      rst,
+  input  wire                      enable_in, warm_en_in,
 
-  // --- Entradas do Front-End (VAs) ---
-  input  stu_pkg::addr_t   pc_in,
-  input  stu_pkg::instr_t  [BLOCK_SIZE-1:0] block_in,
-  input  logic             block_valid_in,
-  
-  input  stu_pkg::spec_level_t spec_level_in,
-  input  logic [stu_pkg::NUM_CORES-1:0] core_busy_in,
+  // laço
+  input  wire                      cand_v_in, trained_in, partial_in, unsafe_in, missy_in, opaque_in,
+  input  stu_pkg::addr_t           head_in,
+  input  wire                      ok_in, judge_in,
+  input  wire  [stu_pkg::KW-1:0]   k_log_in,
+  input  wire  [25:0]              chunk_in,
+  output logic                     tracking_out, resume_out, drop_out,
+  output logic                     reject_l0_out, reject_opaque_out,
 
-  // --- Feedback do Validator (L2) ---
-  input  logic [stu_pkg::NUM_CORES-1:0] squash_in,
-  input  logic [stu_pkg::NUM_CORES-1:0] commit_in,
-  
-  // --- Feedback do Gerenciador de Contexto (L2) ---
-  input  logic             l2_context_copy_done_in, // 1 = Cópia de Registrador OK
+  // núcleos
+  input  wire                      ctx_ok_in,
+  input  wire                      h_frozen_in, h_quiet_in, h_irq_in,
+  input  stu_pkg::addr_t           h_pc_in,
+  input  wire  [stu_pkg::TW-1:0]   h_ret_in, s_ret_in,
+  input  wire                      s_frozen_in, s_quiet_in, s_spec_in, s_idle_in, s_wake_in,
+  input  stu_pkg::addr_t           s_pc_in,
 
-  // === SAÍDAS ===
-  output stu_pkg::core_id_t  master_core_id_out,
-  
-  // --- Saídas Nível 1 (Conservador) ---
-  output logic [stu_pkg::NUM_CORES-1:0] l1_dispatch_valid_out,
-  output stu_pkg::instr_t [stu_pkg::NUM_CORES-1:0]
-                           [BLOCK_SIZE/NUM_CORES_L1_SPLIT-1:0] l1_dispatch_data_out,
+  // recursos e veredito
+  input  wire                      soft_full_in, hard_full_in,
+  input  wire                      spec_empty_in, comm_empty_in, stale_in,
+  input  wire                      fail_in,
+  input  stu_pkg::squash_cause_t   cause_in,
+  input  wire                      ctx_busy_in, verify_ok_in,
+  output logic                     stride_bad_out, timeout_out,
 
-  // --- Saídas Nível 2 (Otimista) ---
-  output stu_pkg::core_id_t  l2_spec_core_id_out,
-  output stu_pkg::addr_t     l2_spec_pc_out,        
-  output logic               l2_spec_start_out,
-  output logic               l2_spec_task_active_out,
-  
-  // --- Saída para Gerenciador de Contexto (L2) ---
-  output logic               l2_context_copy_start_out
+  output logic                     verify_start_out, copy_start_out, copy_join_out, copy_fork_out,
+  output logic                     epoch_start_out, epoch_active_out, warm_out, joining_out,
+  output logic                     commit_out, squash_out,      // squash_out: decisão (pulso)
+  output stu_pkg::squash_cause_t   cause_out,
+  output logic                     flush_out,                   // descarta o buffer (pulso)
+  output logic                     discard_out,                 // squash em curso: escritas do worker não valem mais
+  output logic [23:0]              h_count_out,
+  output logic [15:0]              s_count_out,
+  output logic                     s_early_out,
+  output logic                     epoch_cyc_out, serial_cyc_out,
+  output logic                     cyc_fork_out, cyc_commit_out, cyc_par_out,
+
+  output logic                     h_stop_out, h_go_out,
+  output stu_pkg::addr_t           h_go_pc_out,
+  output logic [15:0]              h_cnt_out,
+  output logic                     s_stop_out, s_halt_out, s_grab_out, s_drop_out, s_go_out
 );
+  import stu_pkg::*;
 
-  // --- Lógica Nível 2: Detecção de Loop ---
-  logic [6:0]       last_instr_opcode;
-  logic [31:0]      imm_b;
-  stu_pkg::addr_t   branch_target_addr;
-  logic             is_backward_branch;
-  logic             l2_fork_trigger;
-
-  assign last_instr_opcode = block_in[BLOCK_SIZE-1][6:0]; [cite: 177]
-  assign imm_b = { {20{block_in[BLOCK_SIZE-1][31]}}, 
-                   block_in[BLOCK_SIZE-1][7], 
-                   block_in[BLOCK_SIZE-1][30:25], 
-                   block_in[BLOCK_SIZE-1][11:8], 1'b0 }; [cite: 177]
-  assign branch_target_addr = (pc_in + (4*(BLOCK_SIZE-1))) + imm_b; [cite: 178]
-  assign is_backward_branch = (last_instr_opcode == 7'b1100011) && 
-                              (branch_target_addr < pc_in); [cite: 178]
-  assign l2_fork_trigger = block_valid_in && is_backward_branch; [cite: 179]
-
-
-  // --- Lógica de Alocação de Núcleo ---
-  stu_pkg::core_id_t  idle_spec_core_l2;
-  logic               idle_core_found_l2;
-  stu_pkg::core_id_t  [NUM_CORES_L1_SPLIT-1:0] idle_spec_cores_l1;
-  logic               idle_cores_found_l1;
-
-  always_comb begin
-    // (Lógica de busca por núcleo ocioso L2)
-    idle_core_found_l2 = 1'b0;
-    idle_spec_core_l2 = '0;
-    for (int i = 1; i < stu_pkg::NUM_CORES; i++) begin
-      if (!core_busy_in[i]) {
-        idle_core_found_l2 = 1'b1;
-        idle_spec_core_l2 = stu_pkg::core_id_t'(i);
-        break;
-      }
-    end
-    
-    // (Lógica de busca por núcleos ocioso L1)
-    idle_cores_found_l1 = 1'b0;
-    idle_spec_cores_l1 = '{default: '0};
-    int cores_encontrados = 0;
-    for (int i = 1; i < stu_pkg::NUM_CORES; i++) begin
-      if (!core_busy_in[i]) {
-        idle_spec_cores_l1[cores_encontrados] = stu_pkg::core_id_t'(i);
-        cores_encontrados++;
-        if (cores_encontrados == NUM_CORES_L1_SPLIT) {
-          idle_cores_found_l1 = 1'b1;
-          break;
-        }
-      }
-    end
-  end
-  
-
-  // --- HPT: Preditor de Histórico de Falhas ---
-  logic [1:0] hpt_table [0:HPT_DEPTH-1];
-  logic [HPT_ADDR_BITS-1:0] hpt_index;
-  logic [1:0] hpt_counter_current;
-  logic [1:0] hpt_counter_next;
-  logic       hpt_predict_fail;
-
-  assign hpt_index = pc_in[HPT_ADDR_BITS+1:2]; [cite: 180]
-  assign hpt_counter_current = hpt_table[hpt_index]; [cite: 180]
-  assign hpt_predict_fail = (hpt_counter_current[1] == 1'b0); [cite: 180]
-  
-  logic update_hpt;
-  logic update_hpt_is_commit;
-
-  always_comb begin
-    hpt_counter_next = hpt_counter_current;
-    if (update_hpt) begin
-      if (update_hpt_is_commit) begin
-        if (hpt_counter_current != 2'b11)
-          hpt_counter_next = hpt_counter_current + 1;
-      end else begin
-        if (hpt_counter_current != 2'b00)
-          hpt_counter_next = hpt_counter_current - 1;
-      end
-    end
-  end
-  
-  // --- FSM (Gerencia o estado L2) ---
-
-  // NOVO: Estado para a cópia de contexto
-  typedef enum logic [1:0] { 
-    IDLE,           
-    L2_CONTEXT_COPY,
-    L2_SPEC_ACTIVE 
+  typedef enum logic [3:0] {
+    S_MON, S_ARM, S_SYNC, S_COPY, S_RUN, S_JOIN, S_VERIFY, S_WAITS, S_MERGE, S_SQUASH
   } state_t;
-  
-  state_t state, next_state;
+  state_t state;
 
-  stu_pkg::core_id_t  l2_spec_core_reg;
-  stu_pkg::addr_t     l2_spec_pc_reg;
-  stu_pkg::addr_t     l2_spec_trigger_pc_reg;
-  
-  assign master_core_id_out = stu_pkg::core_id_t'(0);
-  assign l2_spec_core_id_out = l2_spec_core_reg;
-  assign l2_spec_pc_out = l2_spec_pc_reg;
-  
-  // FSM Sequencial (só para L2)
-  always_ff @(posedge clk or negedge rst) begin
-    if (rst) begin
-      state <= IDLE;
-      l2_spec_core_reg <= '0;
-      l2_spec_pc_reg <= '0;
-      l2_spec_trigger_pc_reg <= '0;
-    end else begin
-      state <= next_state;
-      
-      if (next_state == L2_CONTEXT_COPY && state == IDLE) begin [cite: 182-184]
-        l2_spec_core_reg <= idle_spec_core_l2;
-        l2_spec_pc_reg <= branch_target_addr;
-        l2_spec_trigger_pc_reg <= pc_in;
-      end
-    end
-    
-    // Atualiza HPT
-    if (update_hpt) begin
-      hpt_table[pc_in[HPT_ADDR_BITS+1:2]] <= hpt_counter_next; [cite: 185]
+  logic        warm, chain_q, final_v, s_early;
+  logic [1:0]  h_set, s_set;
+  logic [12:0] swait;
+  logic [23:0] h_count, limit;
+  logic [15:0] s_count;
+  logic        h_calm, s_calm, base_ok, elig, chain, go, merge_done, warm_end, sync_abort;
+
+  // quieto e com os taps já processados
+  assign h_calm = h_frozen_in && (h_set == 2'd3);
+  assign s_calm = s_frozen_in && (s_set == 2'd3);
+
+  // =====================================================================
+  // Escolha do modo
+  // =====================================================================
+  stu_mode_t mode;
+  always_comb begin
+    mode = MODE_L0_BYPASS;
+    if (enable_in && cand_v_in && trained_in && !unsafe_in && ok_in && !judge_in) begin
+      if (!opaque_in)                 mode = MODE_L2_SPECULATE;
+      else if (warm_en_in && missy_in) mode = MODE_L1_WARM;
     end
   end
+  assign base_ok = ctx_ok_in && !s_wake_in && !h_irq_in;
+  assign elig    = (mode != MODE_L0_BYPASS) && base_ok && !partial_in && spec_empty_in &&
+                   (s_spec_in ? s_frozen_in : s_idle_in);
+  assign chain   = (mode == MODE_L2_SPECULATE) && base_ok && (s_pc_in == head_in);
 
-  // Lógica de Saída/FSM Combinacional
-  
+  assign reject_l0_out     = (state == S_MON) && enable_in && cand_v_in && trained_in && unsafe_in;
+  assign reject_opaque_out = (state == S_MON) && enable_in && cand_v_in && trained_in && !unsafe_in && opaque_in &&
+                             !(warm_en_in && missy_in);
+
+  // =====================================================================
+  assign tracking_out     = (state == S_MON) || (state == S_ARM);
+  assign serial_cyc_out   = tracking_out && !h_frozen_in;
+  assign epoch_active_out = (state == S_RUN) || (state == S_JOIN) || (state == S_VERIFY) || (state == S_WAITS);
+  assign epoch_cyc_out    = epoch_active_out || (state == S_SYNC) || (state == S_COPY) || (state == S_MERGE);
+  assign joining_out      = (state == S_JOIN) || (state == S_VERIFY) || (state == S_WAITS) || (state == S_MERGE);
+  assign cyc_fork_out     = (state == S_SYNC) || (state == S_COPY);
+  assign cyc_commit_out   = joining_out;
+  assign cyc_par_out      = (state == S_RUN) && !s_frozen_in;
+  assign warm_out         = warm;
+  assign discard_out      = (state == S_SQUASH);
+  assign h_count_out      = h_count;
+  assign s_count_out      = s_count;
+  assign s_early_out      = s_early;
+  assign timeout_out      = (h_count > limit);
+  assign stride_bad_out   = (state == S_VERIFY) && !ctx_busy_in && !verify_ok_in;
+  // tem que barrar também o início da cópia: uma passada sem o núcleo especulativo
+  // marcaria como enviados registradores que nunca chegaram
+  assign sync_abort       = !cand_v_in || h_pc_in != head_in || s_wake_in || mode == MODE_L0_BYPASS;
+  assign merge_done       = (state == S_MERGE) && !ctx_busy_in && !stale_in;
+  assign warm_end         = (state == S_JOIN) && warm;
+  assign squash_out       = epoch_active_out && (fail_in || warm_end);
+  assign cause_out        = fail_in ? cause_in : SQ_WARM;
+  assign resume_out       = merge_done && !chain_q && (s_pc_in != head_in);
+  assign drop_out         = reject_l0_out || reject_opaque_out ||
+                            (squash_out && (cause_out == SQ_SYNC || timeout_out));
+
   always_comb begin
-    // Padrões
-    next_state = state;
-    update_hpt = 1'b0;
-    update_hpt_is_commit = 1'b0;
-    l1_dispatch_valid_out = '{default: '0};
-    l1_dispatch_data_out = '{default: '0};
-    l2_context_copy_start_out = 1'b0;
-    l2_spec_start_out = 1'b0;
-    l2_spec_task_active_out = 1'b0;
+    h_stop_out = 1'b0; h_go_out = 1'b0; h_go_pc_out = h_pc_in; h_cnt_out = '0;
+    s_stop_out = 1'b0; s_halt_out = 1'b0; s_grab_out = 1'b0; s_drop_out = 1'b0; s_go_out = 1'b0;
+    verify_start_out = 1'b0; copy_start_out = 1'b0; copy_join_out = 1'b0; copy_fork_out = 1'b0;
+    commit_out = 1'b0; flush_out = 1'b0; go = 1'b0;
+    case (state)
+      S_MON: begin
+        h_go_out   = h_frozen_in;                       // parada que chegou tarde demais
+        s_grab_out = elig && !s_spec_in && !h_frozen_in;
+        // só devolve com as escritas aceitas já visíveis a todos: o hart do worker não
+        // pode observar um store do head antes dos outros harts
+        s_drop_out = s_spec_in && s_frozen_in && s_wake_in && spec_empty_in && comm_empty_in;
+      end
+      S_ARM:  h_stop_out = 1'b1;
+      S_SYNC: if (h_calm && s_calm && !sync_abort) begin copy_start_out = 1'b1; copy_fork_out = 1'b1; end
+      S_COPY: go = !ctx_busy_in;
+      S_RUN: begin
+        h_stop_out = !squash_out;
+        s_stop_out = soft_full_in;                      // cheio: fecha o chunk na próxima iteração
+        s_halt_out = hard_full_in;
+      end
+      S_JOIN: begin
+        s_stop_out = 1'b1; s_halt_out = hard_full_in;
+        verify_start_out = h_calm && comm_empty_in && !squash_out;
+      end
+      S_VERIFY: begin
+        s_stop_out = 1'b1; s_halt_out = hard_full_in;
+        if (!ctx_busy_in && final_v && !squash_out) begin
+          commit_out = 1'b1; copy_start_out = 1'b1; copy_join_out = 1'b1; copy_fork_out = chain;
+        end
+      end
+      S_WAITS: begin
+        s_stop_out = 1'b1; s_halt_out = hard_full_in || h_irq_in || swait[12];
+        verify_start_out = s_calm && !squash_out;
+      end
+      S_MERGE: if (merge_done) begin
+        h_go_out = 1'b1; h_go_pc_out = s_pc_in; go = chain_q;
+      end
+      S_SQUASH: begin
+        h_go_out = h_frozen_in; s_halt_out = 1'b1; flush_out = s_calm;
+      end
+      default: ;
+    endcase
+    if (go) begin
+      h_go_out  = 1'b1;
+      h_cnt_out = (16'd1 << k_log_in) - 16'd1;
+      s_go_out  = 1'b1;
+    end
+  end
+  assign epoch_start_out = go;
 
-    // --- O DIRETOR ADAPTATIVO (Lógica de IDLE) ---
-    if (state == IDLE && block_valid_in) begin
-    
-      case (spec_level_in)
-        
-        // NÍVEL 1 (Conservador):
-        stu_pkg::SPEC_LEVEL_1_CONSERVATIVE: begin
-          if (idle_cores_found_l1) begin
-            l1_dispatch_valid_out[idle_spec_cores_l1[0]] = 1'b1;
-            l1_dispatch_data_out[idle_spec_cores_l1[0]][0] = block_in[0];
-            l1_dispatch_data_out[idle_spec_cores_l1[0]][1] = block_in[2];
-            
-            l1_dispatch_valid_out[idle_spec_cores_l1[1]] = 1'b1;
-            l1_dispatch_data_out[idle_spec_cores_l1[1]][0] = block_in[1];
-            l1_dispatch_data_out[idle_spec_cores_l1[1]][1] = block_in[3]; [cite: 186-187]
-          end
-        end
-        
-        // NÍVEL 2 (Otimista):
-        stu_pkg::SPEC_LEVEL_2_OPTIMISTIC: begin
-          // Se for um gatilho E houver núcleo ocioso E o HPT prever sucesso
-          if (l2_fork_trigger && idle_core_found_l2 && !hpt_predict_fail) begin [cite: 188]
-            // ... inicie a CÓPIA DE CONTEXTO.
-            l2_context_copy_start_out = 1'b1;
-            l2_spec_task_active_out = 1'b1;
-            next_state = L2_CONTEXT_COPY;
-          end
-          // Se hpt_predict_fail for 1, não fazemos nada (minimiza perda).
-        end
+  always_ff @(posedge clk or posedge rst) begin
+    if (rst) begin
+      state <= S_MON; warm <= 1'b0; chain_q <= 1'b0; final_v <= 1'b0; s_early <= 1'b0;
+      h_set <= '0; s_set <= '0; swait <= '0; h_count <= '0; limit <= '1; s_count <= '0;
+    end else begin
+      h_set <= (h_frozen_in && h_quiet_in) ? ((h_set == 2'd3) ? 2'd3 : h_set + 1'b1) : 2'd0;
+      s_set <= (s_frozen_in && s_quiet_in) ? ((s_set == 2'd3) ? 2'd3 : s_set + 1'b1) : 2'd0;
+      swait <= (state == S_WAITS) ? (swait[12] ? swait : swait + 1'b1) : '0;
+      h_count <= h_count + 24'(popc(h_ret_in));
+      if (!(&s_count[15:2])) s_count <= s_count + 16'(popc(s_ret_in));
+      if (state == S_RUN && s_frozen_in && !h_frozen_in) s_early <= 1'b1;
+      if (go) begin
+        h_count <= '0; s_count <= '0; s_early <= 1'b0;
+        limit   <= 24'((chunk_in << 2) + 26'd256);
+      end
 
-        // NÍVEL 0 (BYPASS):
-        stu_pkg::SPEC_LEVEL_0_BYPASS: begin
-          // Não faz nada.
+      case (state)
+        S_MON:  if (elig && !h_frozen_in) state <= S_ARM;
+        S_ARM:  if (h_frozen_in) state <= S_SYNC;
+                else if (!elig)  state <= S_MON;
+        S_SYNC:
+          if (sync_abort) state <= S_MON;
+          else if (h_calm && s_calm) begin state <= S_COPY; warm <= (mode == MODE_L1_WARM); end
+        S_COPY: if (!ctx_busy_in) state <= S_RUN;
+        S_RUN:  if (h_frozen_in) state <= S_JOIN;
+        S_JOIN: if (h_calm && comm_empty_in) begin state <= S_VERIFY; final_v <= s_calm; end
+        S_VERIFY: if (!ctx_busy_in) begin
+          if (final_v) begin state <= S_MERGE; chain_q <= chain; end
+          else         state <= S_WAITS;
         end
-        
+        S_WAITS: if (s_calm) begin state <= S_VERIFY; final_v <= 1'b1; end
+        S_MERGE: if (merge_done) state <= chain_q ? S_RUN : S_MON;
+        S_SQUASH: if (flush_out) state <= S_MON;
+        default: state <= S_MON;
       endcase
+      if (squash_out) state <= S_SQUASH;
     end
-    
-    // --- LÓGICA DOS ESTADOS L2 ---
-    
-    // Esperando a cópia do registrador terminar
-    else if (state == L2_CONTEXT_COPY) begin
-      l2_spec_task_active_out = 1'b1;
-      
-      // Se o Validator der SQUASH durante a cópia (ex: exceção), aborte.
-      if (squash_in[l2_spec_core_reg]) begin
-        next_state = IDLE;
-        l2_spec_task_active_out = 1'b0;
-        update_hpt = 1'b1;
-        update_hpt_is_commit = 1'b0;
-      end
-      // Se a cópia terminou, avance e inicie a execução.
-      else if (l2_context_copy_done_in) begin
-        l2_spec_start_out = 1'b1; // Diga ao núcleo para EXECUTAR
-        next_state = L2_SPEC_ACTIVE;
-      end
-    end
-    
-    // Agora estamos executando
-    else if (state == L2_SPEC_ACTIVE) begin
-      l2_spec_task_active_out = 1'b1;
-      
-      if (squash_in[l2_spec_core_reg]) begin
-        next_state = IDLE;
-        l2_spec_task_active_out = 1'b0;
-        update_hpt = 1'b1;
-        update_hpt_is_commit = 1'b0;
-      end 
-      else if (commit_in[l2_spec_core_reg]) begin
-        next_state = IDLE;
-        l2_spec_task_active_out = 1'b0;
-        update_hpt = 1'b1;
-        update_hpt_is_commit = 1'b1;
-      end
-    end
-
   end
 
 endmodule

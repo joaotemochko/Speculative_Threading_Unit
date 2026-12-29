@@ -1,0 +1,452 @@
+diff -ru a/rtl/backend/nebula_lsu.sv b/rtl/backend/nebula_lsu.sv
+--- a/rtl/backend/nebula_lsu.sv
++++ b/rtl/backend/nebula_lsu.sv
+@@ -54,6 +54,14 @@
+     input  wire          trig_deleg,
+     output logic         mmio,           // leitura não-cacheável concluída
+ 
++    // STU
++    input  wire          stu_spec,       // especulando: MMIO e atômicos não executam (replay)
++    output logic         stu_quiet,      // nada pendente na LSU
++    output logic         stu_ld_v,       // acesso cacheável concluído (PA)
++    output logic         stu_st_v,
++    output logic [49:0]  stu_mem_line,
++    output logic [63:0]  stu_mem_mask,
++
+     // estado de tradução
+     input  wire  [63:0]  satp,
+     input  wire  [1:0]   priv,
+@@ -490,7 +498,9 @@
+                     exc_cause = acc_read_perm ? EXC_LOAD_ACCESS_FAULT : EXC_STORE_ACCESS_FAULT;
+                 end else if (!cacheable) begin
+                     // ---------------- MMIO / não cacheável ----------------
+-                    if (is_load) begin
++                    if (stu_spec) begin
++                        done = 1'b1; replay = 1'b1;
++                    end else if (is_load) begin
+                         if (side_ok || ph) go_unc = 1'b1;
+                         else begin done = 1'b1; replay = 1'b1; end
+                     end else if (is_store) begin
+@@ -535,6 +545,8 @@
+                                 bp_after = tr_s.fire && tr_s.after; trig_hit = tr_s.hit;
+                             end
+                         end
++                    end else if (stu_spec) begin
++                        done = 1'b1; replay = 1'b1;
+                     end else if (is_lr) begin
+                         go_atom = 1'b1;
+                     end else begin
+@@ -556,6 +568,13 @@
+                          (is_store || is_sc || is_amo_rmw || (state == L_UNC));
+     assign mmio        = done && !exc && (state == L_UNC);
+ 
++    assign stu_quiet    = sb_empty && (state == L_IDLE) && !req_valid;
++    assign stu_st_v     = (state == L_IDLE) && cacheable && do_sb_push;
++    assign stu_ld_v     = (state == L_IDLE) && cacheable && !exc && !replay &&
++                          is_load && (done || ph_adv);
++    assign stu_mem_line = paddr[55:6];
++    assign stu_mem_mask = 64'(bmask) << {paddr[5:3], 3'b000};
++
+     // =====================================================================
+     // Interface PTW
+     // =====================================================================
+diff -ru a/rtl/cluster/nebula_interconnect.sv b/rtl/cluster/nebula_interconnect.sv
+--- a/rtl/cluster/nebula_interconnect.sv
++++ b/rtl/cluster/nebula_interconnect.sv
+@@ -55,6 +55,7 @@
+     // invalidações para as L1D
+     output logic [NC-1:0]           inv_valid,
+     output logic [49:0]             inv_line,
++    input  wire  [NC-1:0]           rsv_clr,    // STU: hart emprestado perde a reserva LR
+ 
+     // ---------------- memória ----------------
+     output logic                    mem_req,
+@@ -189,6 +190,8 @@
+                 for (int c = 0; c < NC; c++)
+                     if (CW'(c) != cur_core && rsv_a[c][55:6] == c_addr[55:6]) rsv_v[c] <= 1'b0;
+ 
++            for (int c = 0; c < NC; c++) if (rsv_clr[c]) rsv_v[c] <= 1'b0;
++
+             case (state)
+                 X_IDLE: if (sel_v) begin
+                     int core;
+diff -ru a/rtl/common/nebula_pkg.sv b/rtl/common/nebula_pkg.sv
+--- a/rtl/common/nebula_pkg.sv
++++ b/rtl/common/nebula_pkg.sv
+@@ -60,6 +60,9 @@
+     };
+     parameter int L2_LINE_SIZE  = 64;
+ 
++    // contexto de privilégio/tradução que os 2 núcleos precisam ter igual (STU)
++    parameter int STU_CTX_W = 2 + 64 + 3 + 1 + 1 + 1 + 3 + 16*8 + 16*54;
++
+     typedef logic [XLEN-1:0]        xreg_t;
+     typedef logic [FLEN-1:0]        freg_t;
+     typedef logic [PADDR_WIDTH-1:0] paddr_t;
+diff -ru a/rtl/core/nebula_core_full.sv b/rtl/core/nebula_core_full.sv
+--- a/rtl/core/nebula_core_full.sv
++++ b/rtl/core/nebula_core_full.sv
+@@ -95,7 +95,13 @@
+     output logic [4:0]                trace_trap_cause,
+     output logic [63:0]               trace_trap_epc,
+     output logic [63:0]               trace_trap_tval,
+-    output logic [1:0]                trace_priv
++    output logic [1:0]                trace_priv,
++
++    // ---------------- STU (Speculative Threading Unit) ----------------
++    input  stu_pkg::core_ctl_t        stu_ctl,
++    output stu_pkg::core_sts_t        stu_sts,
++    output logic [STU_CTX_W-1:0]      stu_ctx,
++    output logic                      stu_ctx_plain
+ );
+ 
+     assign dmem_upgrade   = 1'b0;
+@@ -143,6 +149,25 @@
+     logic        sb_empty;
+ 
+     // =====================================================================
++    // STU: estado do núcleo
++    //   frozen: pipeline vazio e emissão parada, em fronteira de instrução
++    //   spec  : executando como worker, no segundo banco de registradores
++    // =====================================================================
++    logic        stu_frozen, stu_spec, stu_exc;
++    logic [63:0] stu_npc;          // próximo PC arquitetural
++    logic [63:0] stu_saved_pc;     // PC do WFI interrompido pela STU
++    logic [15:0] stu_cnt;
++    logic        stu_stop, stu_block, stu_arrive;
++    logic [63:0] stu_stop_pc, stu_block_pc;
++    logic        lsu_sb_empty, csr_irq_pending;
++    logic        stu_go_redirect;
++    logic        stu_exits;
++    logic [1:0]  stu_red_l, stu_red_r;   // rd aparece só como 1º / só como 2º operando
++    assign sb_empty        = lsu_sb_empty && stu_ctl.wbuf_empty;
++    assign irq_pending     = csr_irq_pending && !stu_spec;
++    assign stu_go_redirect = stu_ctl.go && stu_frozen && (stu_ctl.go_pc != stu_npc);
++
++    // =====================================================================
+     // PTW
+     // =====================================================================
+     logic        ptw_busy, ptw_resp_valid, ptw_resp_for_d, ptw_resp_page_fault;
+@@ -191,8 +216,9 @@
+     logic [63:0] btb_inval_pc, dec_ras_push_addr;
+ 
+     always_comb begin
+-        f_redirect    = wb_flush || ex_redirect || d_redirect;
+-        f_redirect_pc = wb_flush ? wb_redirect_pc : ex_redirect ? ex_redirect_pc : d_redirect_pc;
++        f_redirect    = wb_flush || ex_redirect || d_redirect || stu_go_redirect;
++        f_redirect_pc = stu_go_redirect ? stu_ctl.go_pc :
++                        wb_flush ? wb_redirect_pc : ex_redirect ? ex_redirect_pc : d_redirect_pc;
+     end
+ 
+     nebula_fetch #(.PMA_BASE(PMA_BASE), .PMA_SIZE(PMA_SIZE), .PMA_ATTR(PMA_ATTR)) u_fetch (
+@@ -404,8 +430,10 @@
+     // =====================================================================
+     // Bancos de registradores
+     // =====================================================================
+-    logic [63:0] xrf  [32];
+-    logic [63:0] fprf [32];
++    // segundo banco (índices 32..63): contexto do worker da STU; o contexto do
++    // próprio hart fica intacto enquanto ele empresta o pipeline
++    logic [63:0] xrf  [64];
++    logic [63:0] fprf [64];
+ 
+     // portas de escrita (WB)
+     logic [1:0]       wr_en, wr_fp;
+@@ -435,7 +463,8 @@
+ 
+     logic [1:0]       mem_v;
+     uop_t             mem_u  [2];
+-    logic [1:0][63:0] mem_res, mem_a, mem_b;
++    logic [1:0][63:0] mem_res, mem_a, mem_b, mem_npc, wb_npc;
++    logic [1:0][63:0] ex_npc;
+     logic [1:0][4:0]  mem_flags;
+ 
+     logic [1:0]       wb_v;
+@@ -519,9 +548,11 @@
+                   !(d0.fu == FU_MUL && d1.fu == FU_MUL) &&
+                   !uses_reg(d1_src, 1'b1, d0_dst) &&
+                   !(d0.rd_en && d1.rd_en && d0.rd == d1.rd && d0.rd_fp == d1.rd_fp) &&
+-                  !d0_redir && !i1_alias;
++                  !d0_redir && !i1_alias &&
++                  // STU: o início do laço não pode ter um store pareado com o desvio
++                  !(stu_ctl.head_v && is_cf(d0) && d1.fu == FU_STORE && d1.pc == stu_ctl.head);
+ 
+-        d_can  = ex_adv && !wb_flush && !ex_redirect;
++        d_can  = ex_adv && !wb_flush && !ex_redirect && !stu_frozen;
+         issue0 = d_can && i0_avail && !i0_alias && !haz0;
+         issue1 = issue0 && i1_avail && pair_ok && !haz1;
+     end
+@@ -648,6 +679,7 @@
+                 act = br_taken[s] ? br_target[s] : br_seq[s];
+                 prd = ex_u[s].pred_taken ? ex_u[s].pred_target : br_seq[s];
+                 br_mispred[s] = ex_v[s] && is_cf(ex_u[s]) && (act != prd);
++                ex_npc[s] = act;
+             end
+ 
+             // resultado
+@@ -774,7 +806,9 @@
+         .ptw_req(ptw_req_d), .ptw_vpn(ptw_vpn_d), .ptw_gnt(!ptw_busy),
+         .ptw_resp_valid, .ptw_resp_for_d, .ptw_resp_vpn, .ptw_resp_asid, .ptw_resp_page_fault,
+         .ptw_resp_access_fault, .ptw_resp_insert, .ptw_resp_ppn, .ptw_resp_level, .ptw_resp_flags,
+-        .sb_empty,
++        .sb_empty(lsu_sb_empty),
++        .stu_spec, .stu_quiet(stu_sts.quiet), .stu_ld_v(stu_sts.ld_v), .stu_st_v(stu_sts.st_v),
++        .stu_mem_line(stu_sts.ld_line), .stu_mem_mask(stu_sts.ld_mask),
+         .snoop_inv_valid(snoop_req_in.valid && snoop_req_in.op == COH_INVALIDATE),
+         .snoop_inv_line(snoop_req_in.addr[55:6]),
+         .dmem_req, .dmem_we, .dmem_addr, .dmem_wdata, .dmem_wstrb, .dmem_uncached,
+@@ -837,10 +871,14 @@
+         replay_flush = 1'b0;
+         replay_pc = '0;
+         wb_hold = 1'b0;
++        stu_block = 1'b0; stu_block_pc = '0;
+ 
+         nxt = wb_u[0].pc + (wb_u[0].is_rvc ? 64'd2 : 64'd4);
+         if (wb_v[0]) begin
+-            if (irq_pending && !wb_side[0]) begin
++            if (stu_spec && (wb_exc[0] || wb_replay[0] || wb_u[0].fu == FU_CSR || wb_u[0].fu == FU_SYS)) begin
++                // worker: exceção ou instrução de nível 0 não executa; para antes dela
++                stu_block = 1'b1; stu_block_pc = wb_u[0].pc;
++            end else if (irq_pending && !wb_side[0]) begin
+                 trap_valid = 1'b1; trap_intr = 1'b1; trap_cause = irq_cause;
+                 trap_epc = wb_u[0].pc; trap_tval = '0;
+             end else if (wb_exc[0]) begin
+@@ -888,7 +926,9 @@
+ 
+             // slot 1
+             if (commit[0] && !serial_flush && !do_mret && !do_sret && wb_v[1]) begin
+-                if (irq_pending && !wb_side[1]) begin
++                if (stu_spec && (wb_exc[1] || wb_replay[1])) begin
++                    stu_block = 1'b1; stu_block_pc = wb_u[1].pc;
++                end else if (irq_pending && !wb_side[1]) begin
+                     trap_valid = 1'b1; trap_intr = 1'b1; trap_cause = irq_cause;
+                     trap_epc = wb_u[1].pc; trap_tval = '0;
+                 end else if (wb_exc[1]) begin
+@@ -917,6 +957,28 @@
+             end
+         end
+ 
++        // STU: paradas em fronteira de instrução
++        stu_stop = 1'b0; stu_stop_pc = stu_npc; stu_arrive = 1'b0; stu_exits = 1'b0;
++        if (!trap_valid) begin
++            for (int s = 0; s < 2; s++)
++                if (commit[s] && is_cf(wb_u[s])) begin
++                    if (stu_ctl.head_v && wb_npc[s] == stu_ctl.head) stu_arrive = 1'b1;
++                    else if (wb_u[s].pc == stu_ctl.bpc)              stu_exits = 1'b1;
++                end
++            if (stu_arrive && stu_ctl.stop_en && stu_cnt == '0 &&
++                !(commit[1] && !is_cf(wb_u[1]) && is_cf(wb_u[0]) && wb_side[1])) begin
++                stu_stop = 1'b1; stu_stop_pc = stu_ctl.head;
++                if (is_cf(wb_u[0]) && wb_npc[0] == stu_ctl.head) commit[1] = 1'b0;
++            end else begin
++                if (commit[0]) stu_stop_pc = wb_npc[commit[1]];
++                if (stu_block) begin
++                    stu_stop = 1'b1; stu_stop_pc = stu_block_pc;
++                end else if (stu_spec && !stu_frozen && (stu_ctl.halt || (stu_ctl.exit_stop && stu_exits))) begin
++                    stu_stop = 1'b1;
++                end
++            end
++        end
++
+         // hits de triggers: aplicados quando a instrução efetiva ou gera exceção
+         trig_hit_we  = 1'b0;
+         trig_hit_val = '0;
+@@ -927,8 +989,11 @@
+             trig_hit_we = 1'b1; trig_hit_val = trig_hit_val | wb_trig_hit[1];
+         end
+ 
+-        wb_flush = trap_valid || serial_flush || replay_flush || do_mret || do_sret;
+-        wb_redirect_pc = trap_valid ? trap_target :
++        wb_flush = trap_valid || serial_flush || replay_flush || do_mret || do_sret ||
++                   stu_stop || stu_ctl.grab || stu_ctl.drop;
++        wb_redirect_pc = stu_ctl.grab ? wb_u[0].pc :
++                         stu_ctl.drop ? stu_saved_pc :
++                         stu_stop ? stu_stop_pc : trap_valid ? trap_target :
+                          (do_mret || do_sret) ? xret_target :
+                          serial_flush ? serial_pc : replay_pc;
+     end
+@@ -954,8 +1019,11 @@
+ 
+     logic        fp_dirty;
+     logic [4:0]  fflags_set;
+-    assign fp_dirty   = (wr_en[0] && wr_fp[0]) || (wr_en[1] && wr_fp[1]);
+-    assign fflags_set = (commit[0] && wb_u[0].fu == FU_FPU) ? wb_flags[0] : 5'd0;
++    logic [4:0]  fflags_now;
++    assign fflags_now = (commit[0] && wb_u[0].fu == FU_FPU) ? wb_flags[0] : 5'd0;
++    // o worker não altera os próprios CSRs: as flags vão para o mestre no COMMIT
++    assign fp_dirty   = (!stu_spec && ((wr_en[0] && wr_fp[0]) || (wr_en[1] && wr_fp[1]))) || stu_ctl.fp_dirty;
++    assign fflags_set = (stu_spec ? 5'd0 : fflags_now) | stu_ctl.fflags;
+ 
+     nebula_csr #(.HART_ID(HART_ID)) u_csr (
+         .clk, .rst_n,
+@@ -964,11 +1032,11 @@
+         .csr_rdata, .csr_illegal,
+         .trap_valid, .trap_intr, .trap_cause, .trap_epc, .trap_tval, .trap_target,
+         .mret(do_mret), .sret(do_sret), .xret_target,
+-        .instret_inc({1'b0, commit[0]} + {1'b0, commit[1]}),
++        .instret_inc(stu_spec ? 2'd0 : {1'b0, commit[0]} + {1'b0, commit[1]}),
+         .fp_dirty, .fflags_set,
+         .irq_mtip(timer_irq), .irq_msip(software_irq), .irq_meip(external_irq),
+         .irq_seip(s_external_irq), .mtime,
+-        .irq_pending, .irq_cause, .wfi_wake,
++        .irq_pending(csr_irq_pending), .irq_cause, .wfi_wake,
+         .priv, .satp, .mprv, .mpp, .sum, .mxr, .tvm, .tw, .tsr, .fs, .frm,
+         .pmpcfg, .pmpaddr, .pmp_lo, .pmp_hi, .pmp_any_locked,
+         .trig, .mie_out(st_mie), .sie_out(st_sie), .deleg_bp, .trig_hit_we, .trig_hit_val,
+@@ -981,8 +1049,13 @@
+     always_ff @(posedge clk) begin
+         for (int s = 0; s < 2; s++)
+             if (wr_en[s]) begin
+-                if (wr_fp[s]) fprf[wr_idx[s]] <= wr_val[s];
+-                else if (wr_idx[s] != 5'd0) xrf[wr_idx[s]] <= wr_val[s];
++                if (wr_fp[s]) fprf[{stu_spec, wr_idx[s]}] <= wr_val[s];
++                else if (wr_idx[s] != 5'd0) xrf[{stu_spec, wr_idx[s]}] <= wr_val[s];
++            end
++        for (int p = 0; p < 2; p++)
++            if (stu_frozen && stu_ctl.rf_we[p]) begin
++                if (stu_ctl.rf_wa[p][5]) fprf[{stu_spec, stu_ctl.rf_wa[p][4:0]}] <= stu_ctl.rf_wd[p];
++                else                     xrf[{stu_spec, stu_ctl.rf_wa[p][4:0]}]  <= stu_ctl.rf_wd[p];
+             end
+     end
+ 
+@@ -998,6 +1071,7 @@
+             wb_res <= '0; wb_b <= '0; wb_res_vaddr <= '0; wb_exc <= '0; wb_cause <= '0; wb_tval <= '0;
+             wb_replay <= '0; wb_side <= '0; wb_mmio <= '0; wb_flags <= '0;
+             wb_bp_after <= '0; wb_trig_hit <= '0;
++            mem_npc <= '0; wb_npc <= '0;
+         end else begin
+             // ---------------- MEM -> WB ----------------
+             if (wb_flush || !mem_adv) begin
+@@ -1010,6 +1084,7 @@
+                     wb_u[s]      <= mem_u[s];
+                     wb_flags[s]  <= mem_flags[s];
+                     wb_b[s]      <= mem_b[s];
++                    wb_npc[s]    <= mem_npc[s];
+                     wb_res_vaddr[s] <= mem_res[s];
+                     wb_exc[s]    <= mem_u[s].exc || (is_ls && lsu_exc);
+                     wb_cause[s]  <= mem_u[s].exc ? mem_u[s].exc_cause : lsu_cause;
+@@ -1037,6 +1112,7 @@
+                         mem_a[s]   <= fa[s];
+                         mem_b[s]   <= fb[s];
+                         mem_res[s] <= ex_res[s];
++                        mem_npc[s] <= ex_npc[s];
+                         mem_flags[s] <= 5'd0;
+                     end
+                     if (ex_is_div || ex_is_fpu) begin
+@@ -1060,15 +1136,15 @@
+                 ex_mc_done    <= 1'b0;
+                 if (issue0) begin
+                     ex_u[0] <= d0;
+-                    ex_a[0] <= rf_read(d0.rs1, d0.rs1_fp, xrf[d0.rs1], fprf[d0.rs1], wr_en, wr_fp, wr_idx, wr_val);
+-                    ex_b[0] <= rf_read(d0.rs2, d0.rs2_fp, xrf[d0.rs2], fprf[d0.rs2], wr_en, wr_fp, wr_idx, wr_val);
+-                    ex_c[0] <= rf_read(d0.rs3, 1'b1,      xrf[d0.rs3], fprf[d0.rs3], wr_en, wr_fp, wr_idx, wr_val);
++                    ex_a[0] <= rf_read(d0.rs1, d0.rs1_fp, xrf[{stu_spec, d0.rs1}], fprf[{stu_spec, d0.rs1}], wr_en, wr_fp, wr_idx, wr_val);
++                    ex_b[0] <= rf_read(d0.rs2, d0.rs2_fp, xrf[{stu_spec, d0.rs2}], fprf[{stu_spec, d0.rs2}], wr_en, wr_fp, wr_idx, wr_val);
++                    ex_c[0] <= rf_read(d0.rs3, 1'b1,      xrf[{stu_spec, d0.rs3}], fprf[{stu_spec, d0.rs3}], wr_en, wr_fp, wr_idx, wr_val);
+                 end
+                 if (issue1) begin
+                     ex_u[1] <= d1;
+-                    ex_a[1] <= rf_read(d1.rs1, d1.rs1_fp, xrf[d1.rs1], fprf[d1.rs1], wr_en, wr_fp, wr_idx, wr_val);
+-                    ex_b[1] <= rf_read(d1.rs2, d1.rs2_fp, xrf[d1.rs2], fprf[d1.rs2], wr_en, wr_fp, wr_idx, wr_val);
+-                    ex_c[1] <= rf_read(d1.rs3, 1'b1,      xrf[d1.rs3], fprf[d1.rs3], wr_en, wr_fp, wr_idx, wr_val);
++                    ex_a[1] <= rf_read(d1.rs1, d1.rs1_fp, xrf[{stu_spec, d1.rs1}], fprf[{stu_spec, d1.rs1}], wr_en, wr_fp, wr_idx, wr_val);
++                    ex_b[1] <= rf_read(d1.rs2, d1.rs2_fp, xrf[{stu_spec, d1.rs2}], fprf[{stu_spec, d1.rs2}], wr_en, wr_fp, wr_idx, wr_val);
++                    ex_c[1] <= rf_read(d1.rs3, 1'b1,      xrf[{stu_spec, d1.rs3}], fprf[{stu_spec, d1.rs3}], wr_en, wr_fp, wr_idx, wr_val);
+                 end
+             end else begin
+                 // EX parado: captura operandos encaminhados (produtores podem sair do WB)
+@@ -1086,6 +1162,94 @@
+     end
+ 
+     // =====================================================================
++    // STU: controle e observação
++    // =====================================================================
++    always_ff @(posedge clk or negedge rst_n) begin
++        if (!rst_n) begin
++            stu_frozen <= 1'b0; stu_spec <= 1'b0; stu_exc <= 1'b0;
++            stu_npc <= '0; stu_saved_pc <= '0; stu_cnt <= '0;
++        end else begin
++            if (stu_arrive && stu_cnt != '0) stu_cnt <= stu_cnt - 1'b1;
++            if (!stu_ctl.stop_en && !stu_spec) stu_cnt <= '0;   // sobra de uma época desfeita
++            if (stu_stop) begin
++                stu_frozen <= 1'b1;
++                stu_npc    <= stu_stop_pc;
++                stu_exc    <= stu_block;
++            end else if (commit[0]) begin
++                stu_npc <= wb_npc[commit[1]];
++            end
++            if (stu_ctl.go && stu_frozen) begin
++                stu_frozen <= 1'b0;
++                stu_npc    <= stu_ctl.go_pc;
++                stu_cnt    <= stu_ctl.go_cnt;
++                stu_exc    <= 1'b0;
++            end
++            if (stu_ctl.grab) begin
++                stu_frozen <= 1'b1; stu_spec <= 1'b1; stu_exc <= 1'b0;
++                stu_saved_pc <= wb_u[0].pc;
++                stu_npc      <= wb_u[0].pc;
++            end
++            if (stu_ctl.drop) begin
++                stu_frozen <= 1'b0; stu_spec <= 1'b0;
++            end
++        end
++    end
++
++    always_comb begin
++        for (int s = 0; s < 2; s++) begin
++            stu_sts.tap[s].valid   = commit[s];
++            stu_sts.tap[s].pc      = wb_u[s].pc;
++            stu_sts.tap[s].npc     = wb_npc[s];
++            stu_sts.tap[s].instr   = wb_u[s].instr;
++            stu_sts.tap[s].loop_cf = (wb_u[s].fu == FU_BRANCH) || (wb_u[s].fu == FU_JAL && !wb_u[s].rd_en);
++            stu_sts.tap[s].rd_en   = wr_en[s];
++            stu_sts.tap[s].rd_fp   = wr_fp[s];
++            stu_sts.tap[s].rd      = wr_idx[s];
++            stu_sts.tap[s].rd_val  = stu_pkg::SW'(wr_val[s]);
++            stu_sts.tap[s].rd_old  = stu_pkg::SW'(xrf[{stu_spec, wr_idx[s]}]);
++            stu_sts.tap[s].rs1_en  = wb_u[s].rs1_en;
++            stu_sts.tap[s].rs2_en  = wb_u[s].rs2_en;
++            stu_sts.tap[s].rs3_en  = wb_u[s].rs3_en;
++            stu_sts.tap[s].rs1_fp  = wb_u[s].rs1_fp;
++            stu_sts.tap[s].rs2_fp  = wb_u[s].rs2_fp;
++            stu_sts.tap[s].rs1     = wb_u[s].rs1;
++            stu_sts.tap[s].rs2     = wb_u[s].rs2;
++            stu_sts.tap[s].rs3     = wb_u[s].rs3;
++            stu_sts.tap[s].red     = stu_pkg::RED_NONE;
++            stu_red_l[s] = 1'b0; stu_red_r[s] = 1'b0;
++            if (wb_u[s].fu == FU_ALU && wb_u[s].rd_en && !wb_u[s].op_a_pc && !wb_u[s].op_a_zero) begin
++                stu_red_l[s] = (wb_u[s].rs1 == wb_u[s].rd) && !(wb_u[s].rs2_en && wb_u[s].rs2 == wb_u[s].rd);
++                stu_red_r[s] = (wb_u[s].rs1 != wb_u[s].rd) && wb_u[s].rs2_en && wb_u[s].rs2 == wb_u[s].rd;
++                case (wb_u[s].alu_op)
++                    ALU_ADD: if (stu_red_l[s] || stu_red_r[s]) stu_sts.tap[s].red = wb_u[s].word ? stu_pkg::RED_ADDW : stu_pkg::RED_ADD;
++                    ALU_SUB: if (stu_red_l[s])      stu_sts.tap[s].red = wb_u[s].word ? stu_pkg::RED_ADDW : stu_pkg::RED_ADD;
++                    ALU_AND: if (stu_red_l[s] || stu_red_r[s]) stu_sts.tap[s].red = stu_pkg::RED_AND;
++                    ALU_OR:  if (stu_red_l[s] || stu_red_r[s]) stu_sts.tap[s].red = stu_pkg::RED_OR;
++                    ALU_XOR: if (stu_red_l[s] || stu_red_r[s]) stu_sts.tap[s].red = stu_pkg::RED_XOR;
++                    default: ;   // min/max: exigem Zbb, que o Nebula não tem
++                endcase
++            end
++        end
++        for (int p = 0; p < 2; p++)
++            stu_sts.rf_rd[p] = stu_ctl.rf_ra[p][5] ? fprf[{stu_spec, stu_ctl.rf_ra[p][4:0]}]
++                                                   : xrf[{stu_spec, stu_ctl.rf_ra[p][4:0]}];
++        stu_sts.st_line = stu_sts.ld_line; stu_sts.st_mask = stu_sts.ld_mask;
++        stu_sts.frozen = stu_frozen;
++        stu_sts.spec   = stu_spec;
++        stu_sts.pc     = stu_npc;
++        stu_sts.exc    = stu_exc;
++        stu_sts.idle   = wb_v[0] && !wb_exc[0] && wb_u[0].fu == FU_SYS && wb_u[0].sys == SYS_WFI &&
++                         !wfi_wake && !stu_spec && stu_sts.quiet;
++        stu_sts.wake   = wfi_wake;
++        stu_sts.irq    = csr_irq_pending;
++        stu_sts.trap   = trap_valid;
++        stu_sts.fflags = stu_spec ? fflags_now : 5'd0;
++        stu_ctx = {priv, satp, mprv, mprv ? mpp : 2'b00, sum, mxr, fs != 2'b00, frm, pmpcfg, pmpaddr};
++        stu_ctx_plain = 1'b1;
++        for (int i = 0; i < NTRIG; i++) if (trig[i].valid) stu_ctx_plain = 1'b0;
++    end
++
++    // =====================================================================
+     // Trace
+     // =====================================================================
+     always_comb begin
