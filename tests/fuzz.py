@@ -87,7 +87,7 @@ def one(i):
     b = go(BASE)
     res, com = "ok", 0
     sq = 0
-    for o in ([], ["--compose=0"], *([] if NAX else [["--warm=1"]]), [f"--irq-every={r.randint(700, 5000)}"]):
+    for o in ([], ["--compose=0"], *([["--main=1"]] if NAX else [["--warm=1"]]), [f"--irq-every={r.randint(700, 5000)}"]):
         s = go(a.sim, *o, *(["+stuev"] if NAX and a.window else []))
         if any(s.get(k) != b.get(k) for k in ("ret", "ram_hash") + (() if NAX and o and "irq" in o[0] else ("pc_hash", "instr"))): res = f"DIVERGE lat={lat} wl={wl} {o} b={b} s={s}"
         com += int(s.get("commits", 0)); sq += sum(int(v) for k, v in s.items() if k.startswith("sq_"))

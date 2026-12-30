@@ -231,50 +231,136 @@ The RTL runs with two cores: **Supernova** (out of order, commit of 4) and **Neb
 
 **Area and timing (Nangate45, typical corner).** One STU is 0.464 mm² after synthesis and 0.575 mm² after placement and clock tree. That is 6.4 % of a Supernova cluster; with the core hooks the cluster grows 11.5 %. The worst register-to-register path is 2.8 ns after global routing (about 355 MHz). SRAM area is a model, not a compiled macro. There is no power grid or detailed routing yet.
 
-The two performance tables above were measured with commit `e352d53`. The current predictor passes the same correctness tests on both cores, but at latency 10 it gives 1.213x on Supernova and 1.243x on Nebula. It was tuned on NaxRiscv, and those numbers were left as they are.
+The two performance tables above were measured with commit `e352d53`. The RTL has changed a lot since then and was not run on these two cores again: they are not ready yet, and NaxRiscv is the core used for development and measurement.
 
-**NaxRiscv** ([SpinalHDL/NaxRiscv](https://github.com/SpinalHDL/NaxRiscv), RV64GC, out of order, Linux-capable; Linux itself was not run). Two harts with coherent write-back L1D and a shared L2. The hooks are in `integration/naxriscv/`. The baseline is the same core without the STU. Both include a fix for an upstream bug in the load-hazard predictor, whose score wrapped from 7 to 0.
+**NaxRiscv** ([SpinalHDL/NaxRiscv](https://github.com/SpinalHDL/NaxRiscv), RV64GC, out of order). Two harts with coherent write-back L1D and a shared L2. The hooks are in `integration/naxriscv/`. The baseline is the same core without the STU. Both include a fix for an upstream bug in the load-hazard predictor, described below.
 
-| Set (memory latency 40) | Programs | Gain | Worst program |
+| Set (bare metal, memory latency 40) | Programs | Commit `f5bc3f5` | Now | Worst program now |
+|---|---:|---:|---:|---:|
+| Embench, short runs | 19 | 1.049x | **1.097x** | 0.905x (`tarfind`) |
+| Embench, 4x the repetitions | 19 | 1.055x | **1.092x** | 0.906x (`tarfind`) |
+| CoreMark, 15 iterations | 1 | 0.996x | **1.044x** | |
+| TACLeBench kernel and sequential | 45 | 1.050x | **1.085x** | 0.948x (`cjpeg_wrbmp`) |
+| PolyBench/C, `MINI` | 30 | 1.163x | **1.267x** | 0.983x (`trisolv`) |
+| BEEBS, programs not in the sets above | 46 | not run | **1.019x** | 0.992x (`sglib-hashtable`) |
+| `riscv-tests` benchmarks | 10 | 1.156x | 1.120x | 0.977x (`towers`) |
+| Kernels in `tests/kernels.c` | 13 | 1.298x | 1.293x | 0.952x (`prefix`) |
+
+How to read this table:
+
+- **Embench has a `fence` in its repetition loop.** Embench repeats the same work many times, and the STU used to run different repetitions in parallel. That gave 1.148x and 1.235x, but it measured the benchmark harness, not the programs. The earlier README reported those numbers.
+- **No set is unseen any more.** BEEBS was the last one. Measured once with the RTL frozen it gave **1.010x**, and that is the fairest estimate for programs the design has never met. It then exposed a defect with floating-point registers, whose fix raised it to 1.013x; the second look of the predictor took it to 1.019x. All other sets guided tuning. An ideal scheduler with the same rules reaches 1.114x on BEEBS: most of those programs have loops that are too short to split.
+- **Six TACLeBench programs are not counted.** `anagram`, `audiobeam`, `rijndael_dec` and `rijndael_enc` also fail on the core without the STU. `ammunition` and `mpeg2` do not finish within the simulation limit.
+- **`riscv-tests` went down** because new loops now have to prove themselves for longer. That removed the losses in short programs (`matrix1` went from 0.893x to 1.00x) and costs some gain in loops that run only once.
+- **`tarfind` loses 9 %.** Stopping and restarting the head around an epoch makes NaxRiscv's hazard predictor learn waits that the program does not need. Three filters were tried; each one lost more elsewhere.
+
+**Linux.** Linux 6.6.70 boots and runs with the STU on, with one or two CPUs online. When Linux leaves CPU 1 idle, the STU borrows it and gives it back when an interrupt arrives. While borrowed, the worker takes the privilege level, page table and FP state of the head core. Static `musl` programs, cycles of the timed region:
+
+| Program | 1 CPU | 2 CPUs |
+|---|---:|---:|
+| coremark | 1.045x | 1.041x |
+| depthconv | 1.488x | 1.489x |
+| edn | 1.646x | 1.456x |
+| huffbench | 0.967x | 0.988x |
+| matmult-int | 1.597x | 1.569x |
+| nettle-aes | 1.383x | 1.331x |
+| qrduino | 1.247x | 1.208x |
+| tarfind | 0.870x | 0.999x |
+| wikisort | 1.019x | 1.005x |
+| gemver | 1.137x | 1.152x |
+| mvt | 1.067x | 1.097x |
+| trmm | 1.054x | 1.086x |
+| **Geometric mean** | **1.186x** | **1.186x** |
+
+The table above was measured before the dynamic roles, with the programs on CPU 0. With two CPUs online, before and after them:
+
+| Program | CPU 1, fixed roles | CPU 1, now | Linux chooses, fixed roles | Linux chooses, now |
+|---|---:|---:|---:|---:|
+| coremark | 1.000x | 1.062x | 1.064x | 1.060x |
+| depthconv | 1.000x | 1.615x | 1.877x | 1.878x |
+| edn | 0.959x | 1.402x | 1.574x | 1.580x |
+| matmult-int | 1.000x | 1.327x | 1.345x | 1.333x |
+| nettle-aes | 1.027x | 1.525x | 1.364x | 1.334x |
+| qrduino | 1.000x | 1.225x | 1.249x | 1.235x |
+| wikisort | 0.989x | 0.982x | 1.002x | 1.005x |
+| gemver | 1.018x | 1.127x | 1.138x | 1.161x |
+| **Geometric mean** | **0.999x** | **1.266x** | **1.301x** | **1.298x** |
+
+- **Either CPU is accelerated now.** With fixed roles, a program on CPU 1 gained nothing. In the "Linux chooses" image the fixed roles already gained, which suggests that Linux kept the programs on CPU 0 in that run, so the two versions tie there.
+- Each value comes from one run. Differences below about 12 % are noise: the unmodified core alone varies 8 % in `huffbench` and 12 % in `edn` from one image to another.
+- With both cores busy running one program each (`coremark` and `depthconv`), `depthconv` took 11 % longer with the STU in two images and the same time in the CPU 1 image. `coremark` stayed within 3 %.
+- Run the Linux images with `--hang=4000000`. The default limit of the simulator stops the run when CPU 0 sleeps.
+
+**Upstream bug.** NaxRiscv's load-hazard predictor has both saturation checks inverted, so a stable store-to-load dependency flushes the pipeline about every second iteration. Report and fix: [docs/naxriscv-issue.md](docs/naxriscv-issue.md). It has not been sent yet. `tests/nax_hazard.py` measures the core before and after the fix, and the STU against both:
+
+| Set | Programs | Core: fixed / original | STU / fixed core | STU + fix / original core |
+|---|---:|---:|---:|---:|
+| Embench (with `fence`) | 19 | 0.988x | 1.097x | 1.084x |
+| CoreMark | 1 | 1.000x | 1.044x | 1.044x |
+| TACLeBench | 45 | 1.010x | 1.085x | 1.096x |
+| PolyBench/C `MINI` | 30 | 1.140x | 1.267x | 1.444x |
+| `riscv-tests` benchmarks | 10 | 1.001x | 1.120x | 1.121x |
+| Kernels in `tests/kernels.c` | 13 | 1.068x | 1.293x | 1.381x |
+
+**Dependencies are bridged before they are squashed.**
+
+| Dependence between the chunks | What the STU does |
+|---|---|
+| WAR, WAW in memory | Never squashes. The store buffer renames the data, and the stores drain in program order. |
+| WAR, WAW in registers | Never squashes. Each core has its own registers and the join picks the last writer. |
+| RAW in registers | Accumulators and constant steps are composed. True recurrences are not speculated. |
+| RAW in memory | The first conflicts squash. The STU then learns how far behind the head the worker must run, and holds it there, so the load finds the value already written. `md5` went from 1.00x to 1.55x and `isqrt` from 1.00x to 1.26x. |
+
+**Why single instructions are not sent to the other core.** A trace study (`tests/limite/`) schedules every instruction ideally on two cores. NaxRiscv fetches 2 instructions per cycle and has 2 ALUs, so the front end is the limit, not the ALUs:
+
+| Ideal model, Embench and `riscv-tests` | 2 cycles between cores | 6 cycles | 12 cycles |
 |---|---:|---:|---:|
-| Embench, short runs | 19 | 1.148x | 0.990x |
-| Embench, 4x the repetitions | 19 | 1.235x | 0.994x |
-| Kernels in `tests/kernels.c` | 13 | 1.298x | 0.932x (`histogram`) |
-| `riscv-tests` benchmarks | 10 | 1.156x | 0.997x |
-| **Held out:** CoreMark | 1 | 0.999x | |
-| **Held out:** TACLeBench kernel and sequential | 45 | 1.050x | 0.893x (`matrix1`, 7302 cycles) |
+| Send single instructions (ADD, MUL, ...) to the idle core | 1.03x | 1.02x | 1.01x |
+| Same, with both front ends fused into one 4-wide core | 1.44x | 1.38x | 1.29x |
 
-The held-out set was run once, after the RTL was frozen. Six more TACLeBench programs are not counted: four trap on the unmodified core too, and two exceed the simulation time limit.
+The second row needs a new core (shared fetch, rename and load/store queues). Whole iterations bring their own fetch, so independent ADDs and MULs reach the idle core inside a chunk.
 
 What changed in the STU for this core:
 
-- **Read-set per word:** one 16-bit mask per line. The store buffer already knows which bytes the worker wrote, so the tracker no longer keeps a write mask.
+- **Read-set:** 128 lines with one bit per byte, in SRAM (`stu_read_set.sv`), 4 ways. A full set counts every later head store to it as a conflict, so nothing is lost.
+- **Distance control:** a loop with memory RAW gets a learned distance between the two cores instead of being given up.
+- **Shared lines:** when both cores write the same cache lines, the head core drains the worker's stores after the commit. This avoids moving the line back and forth.
+- **Saved FP registers:** `fs0` to `fs11`, saved and restored by a called function, no longer block a loop. The join compares their full value.
 - **Store buffer data in SRAM** (`stu_l1_buffer.sv`).
 - **Trip count prediction:** the iterations left are split between the two cores.
-- **Predictor:** two-way table that keeps a profit balance per loop.
-- **Pre-roll:** when the compiler keeps values from earlier iterations in registers, the worker first runs the last 1 to 3 iterations of the head as a draft, and the rebuilt registers are checked against the head at the join. `stencil` goes from 1.00x to 1.65x. No Embench program has this pattern in a hot loop.
+- **Predictor:** two-way table that keeps a profit balance per loop. A loop too short to pay for one epoch gives way to the loop around it.
+- **Loop exit:** leaving the loop body by any branch ends the chunk, not only by the last branch.
+- **Dynamic roles:** either hart can be the head. When the current head sleeps in `WFI` and the other hart is busy, the STU changes sides after 32 cycles. Before a former head is borrowed, its TLB and instruction cache are flushed once.
+- **Second look:** before giving up a loop whose chunks do commit, the predictor measures its serial speed once more. The first sample is often taken with cold caches or right after start-up.
+- **Pre-roll** (off by default, `PRE=1`): the worker runs the last 1 to 3 iterations of the head as a draft to rebuild registers carried between iterations. It takes `stencil` from 1.00x to about 1.6x, but no real program gains. In PolyBench it never starts: at `-O2` and `-O3`, only 8 of 182 loop entries with such registers can be rebuilt this way, because the others are true recurrences.
 
-STU plus hooks add **8.5 %** to the pair of cores after synthesis (Nangate45, L1 included, L2 not included, SRAM area from a model). There is no placement for this core yet.
+STU plus hooks add **9.9 %** to the pair of cores after synthesis (Nangate45, L1 included, L2 not included, SRAM area from a model). It was 8.8 % before the larger read-set and the distance control, and 9.7 % before the dynamic roles. The critical path of the core stays at 3.48 ns; the worst register-to-register path inside the STU blocks is 3.30 ns, not counting SRAM access. Paths that cross the role multiplexers between a core and the STU are not covered by this analysis. There is no placement for this core yet.
 
 | Command | What it does |
 |---|---|
 | `integration/naxriscv/build.sh fetch`, `gen base`, `gen stu` | Clone the tested commit, apply the hooks, generate Verilog |
 | `make nax`, `make nax-test`, `make nax-bench`, `make nax-area` | Build, correctness, performance, area |
 | `tests/isa_nax/run.sh` | `riscv-tests` ISA suite with and without the hooks |
-| `tests/build_reserva.py`, `tests/run_nax.py --dir elf_res` | Held-out set |
+| `tests/build_nax.py --fence --out elf_f` | Embench with the `fence` |
+| `tests/build_reserva.py`, `tests/build_polybench.py`, `tests/build_beebs.py` | CoreMark, TACLeBench, PolyBench and BEEBS |
+| `tests/limite/limite.py [--lacos] <set>` | Ideal limits from Spike traces, per instruction or per loop |
+| `tests/run_nax.py --dir <elf_f, elf_res, elf_pb, elf_bb>` | Performance of one set |
+| `tests/run_nax.py --cfg hart1` | Same programs with `main` on hart 1, to test the dynamic roles |
+| `tests/linux/build.py <name> [--cpus 1 or 2] [--pin MASK] <programs>` | Linux image: firmware, kernel, device tree and benchmarks. `--pin` is a CPU mask (2 = CPU 1); 0 lets Linux choose |
 
 Implementation choices for the open decisions: K is chosen per loop (about 1024 instructions per chunk), registers are copied back to the head core, and the LCT trains for 2 iterations.
 
 Not done or different from the text above:
 
 - A STU only borrows the neighbour in its own pair. Idle cores elsewhere in the cluster are not used.
+- The roles follow the load, not the chunk: they change when the other hart is the busy one, not at every commit. Changing at every chunk was modelled with the real resources (`par35real` and `roda35real` in `tests/limite/`): +0.6 % on Embench and `riscv-tests`, -0.7 % on TACLeBench, -1 % on BEEBS, +2.9 % on PolyBench. It was not built.
 - On NaxRiscv only stores from the head core are checked against the read-set, so clusters of more than two harts are not covered there.
 - **L1 (Warm)** is implemented but off by default. The clusters have no shared cache to warm.
 - **`min`/`max` reductions** are implemented in the STU but untested.
 - **Overflow** ends the chunk early; the instructions already completed can still commit. If the store buffer cannot hold the writes at all, the chunk is squashed.
 - Loads from mispredicted paths stay in the read-set. This is safe, but it can cause extra squashes.
 - `minstret` on the head core does not count instructions committed by the speculative core.
-- The prefetcher comparison and the trace-based coverage study are still to be done.
+- The prefetcher comparison and the share of time that only composition makes eligible are still to be measured.
 
 ## License
 

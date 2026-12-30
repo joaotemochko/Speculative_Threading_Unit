@@ -14,9 +14,10 @@ ap.add_argument("--embench", default=R + "/build/tp/embench")
 ap.add_argument("--rvtests", default=os.path.expanduser("~/Nebula_Core/build/riscv-tests"))
 ap.add_argument("--mul", type=int, default=1, help="multiplica as repetições do Embench")
 ap.add_argument("--out", default="elf")
+ap.add_argument("--fence", action="store_true", help="fence a cada repetição do Embench: a STU não pode paralelizar o laço de repetição do próprio benchmark")
 a = ap.parse_args()
 CC = os.environ.get("RISCV", os.path.expanduser("~/eda/riscv")) + "/bin/riscv64-unknown-elf-gcc"
-O = R + "/build/nax/" + a.out; os.makedirs(O, exist_ok=True); W = f"{R}/build/nax/src{a.mul}"; os.makedirs(W, exist_ok=True)
+O = R + "/build/nax/" + a.out; os.makedirs(O, exist_ok=True); W = f"{R}/build/nax/src{a.mul}{'f' * a.fence}"; os.makedirs(W, exist_ok=True)
 # -mstrict-align: o NaxRiscv gera exceção em acesso desalinhado
 CF = "-march=rv64gc -mabi=lp64d -mcmodel=medany -mstrict-align -O2 -Wl,--no-warn-rwx-segments -nostartfiles".split()
 L = ["-T", R + "/tests/link_nax.ld", R + "/tests/crt_nax.S"]
@@ -32,16 +33,19 @@ for k in RV:
     jobs.append((f"rv_{k}", CF + "-fno-tree-loop-distribute-patterns -std=gnu99 -fpermissive -DPREALLOCATE=1 -ffast-math -fno-common -fno-builtin-printf -Dmain=bench_main -include".split() +
                  [R + "/tests/rv_pre.h"] + (["-DMM"] if k == "mm" else []) + [f"-I{B}/env", f"-I{B}/benchmarks/common", f"-I{B}/benchmarks/{k}"] +
                  L + src + [R + "/tests/rv_wrap.c", "-lm", "-lc", "-lgcc"]))
-E = a.embench
+E = a.embench; nf = {}
 for k, n in SCALE.items():
     d = f"{W}/{k}"; os.makedirs(d, exist_ok=True)
     for f in glob.glob(f"{E}/src/{k}/*"):
         t = open(f).read()
         t = re.sub(r"(#define LOCAL_SCALE_FACTOR) \d+", rf"\1 {n * a.mul}", t)
+        if a.fence:
+            t, m = re.subn(r"(for \(unsigned int gsf_cnt = 0; gsf_cnt < gsf; gsf_cnt\+\+\)\s*\{)", r'\1 __asm__ volatile("fence" ::: "memory");', t); nf[k] = nf.get(k, 0) + m
         if k == "xgboost": t = t.replace("i < SAMPLES_IN_FILE", "i < 8").replace("return r >= SAMPLES_IN_FILE", "return r >= 6")   # 8 amostras das 128
         open(f"{d}/{os.path.basename(f)}", "w").write(t)
     jobs.append((f"eb_{k}", CF + ["-DGLOBAL_SCALE_FACTOR=1", "-DWARMUP_HEAT=1", "-DHAVE_CONFIG_H", "-std=gnu17", "-w", f"-I{E}/support", f"-I{R}/tests/embench", f"-I{d}"] + L +
                  glob.glob(d + "/*.c") + [f"{E}/support/main.c", f"{E}/support/beebsc.c", R + "/tests/embench/board_nax.c", "-lm", "-lc", "-lgcc"]))
+if a.fence and [k for k in SCALE if nf.get(k) != 1]: sys.exit(f"fence não inserido uma vez em cada programa: {nf}")
 def one(j):
     p = subprocess.run([CC, *j[1], "-o", f"{O}/{j[0]}.elf"], capture_output=True, text=True)
     return j[0], p.returncode, p.stderr[-600:]

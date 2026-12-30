@@ -37,7 +37,7 @@ C    := $(B)/$(CORE)
 RTL  := $(subst %,$(CORE),$(MODS) cluster/%_interconnect)
 STU  := $(addprefix src/,stu_pkg.sv stu_safety_filter.sv stu_loop_detector.sv \
         stu_profit_predictor.sv stu_live_in_table.sv stu_context_manager.sv stu_store_buffer.sv \
-        stu_memory_tracker.sv stu_validator.sv stu_perf_counters.sv stu_fork_controller.sv stu_engine.sv stu_top.sv)
+        stu_memory_tracker.sv stu_read_set.sv stu_validator.sv stu_perf_counters.sv stu_fork_controller.sv stu_engine.sv stu_top.sv)
 VF   := --output-split 8000 --cc --exe --build -j $(J) -O3 --assert --x-assign fast --x-initial fast -Wno-fatal -Wno-WIDTH -Wno-UNUSED \
         -Wno-UNOPTFLAT -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY -Wno-CASEINCOMPLETE -Wno-USEBEFOREDECL
 CXXF := -O2 -std=c++17 -I$(SRC)/tb/sim -DTW=$(TW)
@@ -123,7 +123,7 @@ nax:
 	integration/naxriscv/build.sh sim stu
 	python3 tests/build_nax.py
 nax-test:
-	python3 tests/run_nax.py --cfg stu,off,nocomp,irq
+	python3 tests/run_nax.py --cfg stu,off,nocomp,irq,hart1,hart1irq
 	python3 tests/fuzz.py --core nax -n 80
 	python3 tests/fuzz.py --core nax -n 80 --window 0.5
 nax-bench:

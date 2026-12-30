@@ -99,9 +99,20 @@ package stu_pkg;
     SQ_WARM = 3'd7    // fim normal de uma época L1
   } squash_cause_t;
 
+  parameter int LGW = 8;             // atraso do especulativo, em unidades de 32 instruções
+
   function automatic logic [3:0] popc(input logic [TW-1:0] v);
     popc = '0;
     for (int i = 0; i < TW; i++) popc = popc + 4'(v[i]);
+  endfunction
+
+  // FP preservados pela convenção de chamada: fs0-fs1 (f8-f9) e fs2-fs11 (f18-f27)
+  parameter int NFS = 12;
+  function automatic logic is_fs(input ridx_t r);
+    is_fs = r[5] && (r[4:1] == 4'd4 || (r[4:0] >= 5'd18 && r[4:0] <= 5'd27));
+  endfunction
+  function automatic logic [3:0] fs_idx(input ridx_t r);     // f8 -> 0, f9 -> 1, f18 -> 2, ..., f27 -> 11
+    fs_idx = {r[3] & r[4], r[2:0]};
   endfunction
 
   // --- Uma instrução efetivada, vista pela STU ---
@@ -122,8 +133,10 @@ package stu_pkg;
   typedef struct packed {
     logic             head_v;
     addr_t            head, bpc;       // início do laço / PC do desvio de laço
+    logic             far;             // o corpo não cabe em [head, bpc]: só o desvio de laço marca a saída
     logic             stop_en;         // congela ao chegar em 'head' com contador 0
     logic             exit_stop;       // (worker) congela ao sair do laço
+    logic             hold;            // (worker) não despacha: espera o head escrever o que ele vai ler
     logic             halt;            // (worker) congela na próxima fronteira de instrução
     logic             grab, drop;      // toma / devolve o worker (parado em WFI)
     logic             go;              // descongela em go_pc

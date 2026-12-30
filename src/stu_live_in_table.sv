@@ -11,8 +11,11 @@
  *   other acesso que não seja a redução 'op'      delta  variação na iteração
  * Classe: !wr&exp -> Invariant; wr&!other -> Reduction; wr&!exp -> Local;
  *         wr&exp com delta constante -> Stride; senão Opaque. FP não tem
- *         Reduction nem Stride. O delta usa só os SW bits baixos: um stride maior
+ *         Reduction, e só tem Stride no caso abaixo. O delta usa só os SW bits baixos: um stride maior
  *         é previsto errado e o VERIFY da junção o pega.
+ *
+ * fs0-fs11: se a última escrita de cada iteração é um load da pilha (a função chamada
+ * salvou e restaurou), aposta que o valor não muda: Stride de passo 0, conferido por valor.
  *
  * Conferência: a classe pode estar errada, então nada depende dela para a
  * correção. Ler no especulativo um valor que não foi enviado, usar um acumulador
@@ -68,6 +71,7 @@ module stu_live_in_table #(
   red_op_t [31:0]   op;
   stride_t [31:0]   delta, stride;
   logic [31:0]      sbad;
+  logic [63:0]      fkeep, flast;                      // fsX devolvido em toda iteração; na atual
 
   always_comb begin
     opaque_out = 1'b0;
@@ -80,6 +84,7 @@ module stu_live_in_table #(
       else if (red)     class_out[r] = CLS_REDUCTION;
       else if (!e)      class_out[r] = CLS_LOCAL;
       else if (r < 32 && !sbad[r[4:0]]) class_out[r] = CLS_STRIDE;
+      else if (is_fs(6'(r)) && fkeep[r]) class_out[r] = CLS_STRIDE;
       else              class_out[r] = CLS_OPAQUE;
       if (class_out[r] == CLS_OPAQUE) opaque_out = 1'b1;
     end
@@ -99,11 +104,11 @@ module stu_live_in_table #(
   always_ff @(posedge clk or posedge rst) begin
     if (rst) begin
       wr <= '0; exp <= '0; other <= '0; redexp <= '0; it_wr <= '0; it_acc <= '0;
-      op <= '0;
+      op <= '0; fkeep <= '1; flast <= '1;
     end else begin
-      logic [63:0] v_wr, v_exp, v_oth, v_rx, i_wr, i_acc;
+      logic [63:0] v_wr, v_exp, v_oth, v_rx, i_wr, i_acc, v_fk, i_fl;
       red_op_t [31:0] v_op;
-      v_wr = wr; v_exp = exp; v_oth = other; v_rx = redexp; i_wr = it_wr; i_acc = it_acc; v_op = op;
+      v_wr = wr; v_exp = exp; v_oth = other; v_rx = redexp; i_wr = it_wr; i_acc = it_acc; v_op = op; v_fk = fkeep; i_fl = flast;
       for (int s = 0; s < TW; s++) begin
         commit_tap_t t;
         ridx_t [2:0] r; logic [2:0] ren; ridx_t rd; logic red;
@@ -131,14 +136,15 @@ module stu_live_in_table #(
               i_acc[rd] = 1'b0;
             end
             v_wr[rd] = 1'b1; i_wr[rd] = 1'b1;
+            i_fl[rd] = (t.instr[6:0] == 7'h07) && (t.rs1 == 5'd2);
           end
         end
         if (l_end[s]) begin
-          i_wr = '0; i_acc = '0;
-          if (l_new) begin v_wr = '0; v_exp = '0; v_oth = '0; v_rx = '0; v_op = '0; end
+          i_wr = '0; i_acc = '0; v_fk = v_fk & i_fl; i_fl = '1;
+          if (l_new) begin v_wr = '0; v_exp = '0; v_oth = '0; v_rx = '0; v_op = '0; v_fk = '1; end
         end
       end
-      wr <= v_wr; exp <= v_exp; other <= v_oth; redexp <= v_rx; it_wr <= i_wr; it_acc <= i_acc; op <= v_op;
+      wr <= v_wr; exp <= v_exp; other <= v_oth; redexp <= v_rx; it_wr <= i_wr; it_acc <= i_acc; op <= v_op; fkeep <= v_fk; flast <= i_fl;
     end
   end
 

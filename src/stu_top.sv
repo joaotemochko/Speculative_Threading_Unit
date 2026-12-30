@@ -60,6 +60,7 @@ module stu_top #(
   assign refill[WORKER] = c_ack[WORKER] && !c_we[WORKER] && !c_unc[WORKER] && !c_amo[WORKER];
 
   stu_engine #(.TARGET_LEN(TARGET_LEN), .MIN_LEN(MIN_LEN), .PRED_DEPTH(PRED_DEPTH), .READ_DEPTH(READ_DEPTH), .PRE(1'b0)) u_engine (
+    .role_new_in(1'b0),
     .clk, .rst, .enable_in, .compose_en_in, .warm_en_in, .ctl_out, .sts_in, .ctx_ok_in, .refill_in(refill),
     .m_valid_in(x_inv_valid[WORKER]), .m_line_in(x_inv_line), .m_mask_in(x_inv_strb),
     .buf_joining_out(joining), .buf_commit_out(), .buf_flush_out(flush), .buf_discard_out(discard),

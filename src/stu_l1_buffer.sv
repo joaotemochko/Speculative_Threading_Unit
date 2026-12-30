@@ -19,11 +19,14 @@ module stu_l1_buffer #(
   parameter int DEPTH = 32,
   parameter int SOFT  = 16,
   parameter int HARD  = 22,
+  parameter int HDR   = 2,           // quem drena: 0 = worker, 1 = head, 2 = conforme o uso das linhas
+  parameter int FEW   = 4,           // época com até FEW linhas escritas: todas do head
   parameter bit OWN   = 1'b1         // pede a linha em modo exclusivo já no 1º store
 )(
   input  wire                 clk,
   input  wire                 rst,
   input  wire                 commit_in, squash_in, discard_in,
+  output logic                dr_head_out,      // a drenagem em curso é feita pela L1D do head
 
   // stores efetivados do worker
   input  wire                 st_valid_in,
@@ -46,6 +49,8 @@ module stu_l1_buffer #(
   // store do head sobre linha ainda não drenada: espera
   input  stu_pkg::line_t      h_st_line_in,
   output logic                h_st_hold_out,
+  input  wire                 h_st_v_in,        // store do head que chegou à L1D
+  input  stu_pkg::line_t      h_st_done_in,
 
   // drenagem -> porta de stores da L1D do worker
   output logic                dr_valid_out,
@@ -142,7 +147,7 @@ module stu_l1_buffer #(
   // ---------------- drenagem ----------------
   // Ordem crescente de (entrada, palavra). e_sent/c_sent marcam o que já saiu; o ack
   // vem na mesma ordem e libera a palavra (fila q). Um redo zera as marcas.
-  logic [DEPTH-1:0] e_sent, e_oh;
+  logic [DEPTH-1:0] e_sent, e_oh, shared;       // shared: linha disputada, quem drena é o head
   logic [IW-1:0]    e_i;
   logic [7:0]       c_sent, c_has, c_rem, c_nxt;
   logic [2:0]       c_dw;
@@ -156,7 +161,7 @@ module stu_l1_buffer #(
   logic [$clog2(QN)-1:0] q_h, q_t;
   logic [$clog2(QN):0]   q_n;
   always_comb begin
-    e_oh = first(v_comm & ~e_sent);
+    e_oh = first(v_comm & ~e_sent & (dr_head_out ? shared : ~shared) & {DEPTH{dr_head_out || (v_comm & shared) == '0}});
     e_i  = enc(e_oh);
     for (int d = 0; d < 8; d++) c_has[d] = |strb[e_i][d*8 +: 8];
     c_rem = c_has & ~c_sent;
@@ -168,6 +173,31 @@ module stu_l1_buffer #(
     dr_pick  = (e_oh != '0) && (c_rem != '0) && rd_free && out_free && !dr_redo_in &&
                (q_n + ($clog2(QN)+1)'(s1_v) < ($clog2(QN)+1)'(QN));
   end
+
+  // Quem drena cada linha? A que o head escreveu nesta época, ou que o worker já tinha escrito na
+  // anterior (pilha, contadores, a linha de saída na fronteira), é disputada: vai para a L1D do
+  // head, que a usa a seguir, e o worker nem pede a posse. Linha nova (vetor) fica com o worker.
+  // Época que escreve poucas linhas também: o próximo chunk do head continua nelas.
+  // Primeiro saem todas as do head; a troca espera a última confirmação.
+  logic [63:0]      w_now, w_last, h_now;    // linhas escritas pelo worker nesta época e na última, e pelo head; 6 bits de hash
+  logic             w_new, w_share;
+  logic [2:0]       n_now, n_last;           // linhas por época (satura)
+  function automatic logic [5:0] hx(input line_t l); return l[5:0] ^ l[11:6]; endfunction
+  assign w_new   = w_go && !w_hit;
+  assign w_share = (HDR == 1) || (HDR == 2 && (n_last <= 3'(FEW) || w_last[hx(st_line_in)] || h_now[hx(st_line_in)]));
+  always_ff @(posedge clk or posedge rst)
+    if (rst) begin w_now <= '0; w_last <= '0; h_now <= '0; shared <= '0; dr_head_out <= 1'b0; n_now <= '0; n_last <= '0; end
+    else begin
+      if (commit_in) begin w_last <= w_now; n_last <= n_now; end
+      if (commit_in || squash_in) begin w_now <= '0; n_now <= '0; h_now <= '0; end
+      else begin
+        if (w_new)     begin w_now[hx(st_line_in)] <= 1'b1; n_now <= n_now + 3'(!(&n_now)); end
+        if (h_st_v_in) h_now[hx(h_st_done_in)] <= 1'b1;
+      end
+      for (int e = 0; e < DEPTH; e++)
+        if (w_new && w_sel[e]) shared[e] <= w_share;
+      if (q_n == '0 && !s1_v && !dr_pick) dr_head_out <= (v_comm & shared) != '0;
+    end
 
   // pedido antecipado de posse da linha
   logic  own_v;
@@ -212,7 +242,7 @@ module stu_l1_buffer #(
         q_h <= '0; q_t <= '0; q_n <= '0; e_sent <= '0; c_sent <= '0; s1_v <= 1'b0; s1_fresh <= 1'b0;
       end
       if (own_v && !s1_v && dr_ready_in) own_v <= 1'b0;
-      if (OWN && w_go && !w_hit) begin own_v <= 1'b1; own_line <= st_line_in; end
+      if (OWN && w_new && !w_share) begin own_v <= 1'b1; own_line <= st_line_in; end
     end
   end
 

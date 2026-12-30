@@ -5,17 +5,23 @@
  * @module stu_nax
  * @brief A STU para um par de harts do NaxRiscv: portas simples (BlackBox do
  * SpinalHDL), stu_engine e stu_l1_buffer. Índice 0 = head, 1 = worker.
+ *
+ * Papéis: head é o hart que está trabalhando. Se o head do momento dorme em WFI e o outro
+ * não, com nada emprestado nem pendente, 'swap' inverte e o StuSoc cruza as portas.
  */
 module stu_nax #(
   parameter int TARGET_LEN  = 1024,
   parameter int MIN_LEN     = 128,
   parameter int PRED_DEPTH  = 64,
-  parameter int READ_DEPTH  = 64,
+  parameter int READ_DEPTH  = 128,
   parameter int WRITE_DEPTH = 32,
   parameter bit TRIP        = 1'b1,
-  parameter bit PRE         = 1'b1,
-  parameter int GRAN        = 4,
-  parameter bit OWN         = 1'b1
+  parameter bit PRE         = 1'b0,    // pré-rolagem (H4): nenhum programa real ganhou com ela
+  parameter bit RS_SRAM     = 1'b1,
+  parameter int GRAN        = 1,
+  parameter bit OWN         = 1'b1,
+  parameter bit SWAP        = 1'b1,    // qualquer hart pode ser o head
+  parameter int HDR         = 2        // quem drena: 0 = worker, 1 = head, 2 = conforme o uso das linhas
 )(
   input  wire              clk, rst,
   input  wire              enable, compose,
@@ -34,7 +40,7 @@ module stu_nax #(
   // --- controle ---
   output logic                   head_v,
   output logic [63:0]            head, bpc,
-  output logic [1:0]             stop_en, halt, grab, drop, go,
+  output logic [1:0]             stop_en, hold, halt, grab, drop, go,
   output logic [1:0][63:0]       go_pc,
   output logic [1:0][15:0]       go_cnt,
   output logic [5:0]             rf_ra0, rf_ra1, rf_wa0, rf_wa1,
@@ -60,11 +66,12 @@ module stu_nax #(
   input  wire  [7:0]             sb_strb,
   input  wire  [63:0]            h_st_addr,
   output logic                   h_st_hold,
-  output logic                   dr_valid, dr_own,
+  output logic                   dr_valid, dr_own, dr_head,
   output logic [63:0]            dr_addr, dr_data,
   output logic [7:0]             dr_strb,
   input  wire                    dr_ready, dr_ack, dr_redo,
 
+  output logic                   swap,       // 1: o hart 1 é o head
   output logic                   epoch, commit, squash,
   output logic [639:0]           stats
 );
@@ -91,21 +98,34 @@ module stu_nax #(
       sts[c].ld_mask = 64'(ld_strb[c]) << {ld_addr[c][5:3], 3'b0};
       sts[c].st_v    = st_valid[c]; sts[c].st_line = st_addr[c][6 +: LINE_W];
       sts[c].st_mask = 64'(st_strb[c]) << {st_addr[c][5:3], 3'b0};
-      stop_en[c] = ctl[c].stop_en; halt[c] = ctl[c].halt; grab[c] = ctl[c].grab; drop[c] = ctl[c].drop; go[c] = ctl[c].go;
+      stop_en[c] = ctl[c].stop_en; hold[c] = ctl[c].hold; halt[c] = ctl[c].halt; grab[c] = ctl[c].grab; drop[c] = ctl[c].drop; go[c] = ctl[c].go;
       go_pc[c]   = ctl[c].go_pc;   go_cnt[c] = ctl[c].go_cnt;
       rf_we[c]   = ctl[c].rf_we;   rf_wd0[c] = ctl[c].rf_wd[0]; rf_wd1[c] = ctl[c].rf_wd[1];
     end
   end
-  assign head_v = ctl[0].head_v; assign head = ctl[0].head; assign bpc = ctl[0].bpc;
+  assign head_v = ctl[0].head_v; assign head = ctl[0].head; assign bpc = ctl[0].bpc | 64'(ctl[0].far);
   assign rf_ra0 = ctl[0].rf_ra[0]; assign rf_ra1 = ctl[0].rf_ra[1];
   assign rf_wa0 = ctl[0].rf_wa[0]; assign rf_wa1 = ctl[0].rf_wa[1];
   assign c_fflags = ctl[0].fflags; assign c_fp_dirty = ctl[0].fp_dirty;
 
   logic flush, discard, bsoft, bhard, bover, spec_empty, comm_empty;
+  localparam int ROLE_WAIT = 5;            // 2^5 ciclos assim antes de trocar
+  logic [ROLE_WAIT-1:0] role_n;
+  logic                 role_can, role_new;
+  assign role_can = SWAP && enable && idle[MASTER] && !idle[WORKER] && spec == '0 && frozen == '0 &&
+                    u_engine.tracking && !(|grab) && !(|go) && spec_empty && comm_empty;
+  always_ff @(posedge clk or posedge rst)
+    if (rst) begin swap <= 1'b0; role_n <= '0; role_new <= 1'b0; end
+    else begin
+      role_n   <= role_can ? role_n + 1'b1 : '0;
+      role_new <= role_can && (&role_n);          // o motor esquece o laço do outro hart
+      if (role_can && (&role_n)) swap <= !swap;
+    end
+
   assign wbuf_empty = comm_empty;
   assign lk_own[0] = 8'd0;
-  stu_engine #(.TARGET_LEN(TARGET_LEN), .MIN_LEN(MIN_LEN), .PRED_DEPTH(PRED_DEPTH), .READ_DEPTH(READ_DEPTH), .TRIP(TRIP), .OWN_W(1'b0), .PRE(PRE), .GRAN(GRAN)) u_engine (
-    .clk, .rst, .enable_in(enable), .compose_en_in(compose), .warm_en_in(1'b0),
+  stu_engine #(.TARGET_LEN(TARGET_LEN), .MIN_LEN(MIN_LEN), .PRED_DEPTH(PRED_DEPTH), .READ_DEPTH(READ_DEPTH), .TRIP(TRIP), .OWN_W(1'b0), .RS_SRAM(RS_SRAM), .PRE(PRE), .GRAN(GRAN)) u_engine (
+    .clk, .rst, .enable_in(enable && !role_new), .role_new_in(role_new), .compose_en_in(compose), .warm_en_in(1'b0),
     .ctl_out(ctl), .sts_in(sts), .ctx_ok_in(ctx_ok), .refill_in(refill),
     .m_valid_in(st_valid[0]), .m_line_in(sts[0].st_line), .m_mask_in(sts[0].st_mask),
     .buf_joining_out(), .buf_commit_out(), .buf_flush_out(flush), .buf_discard_out(discard),
@@ -128,10 +148,24 @@ module stu_nax #(
   end
   always_ff @(posedge clk) if (show && spec[1]) for (int s = 0; s < 2; s++) if (tap_valid[1][s])
     $display("WTAP %0d %x -> %x  %x", cyc, tap_pc[1][s], tap_npc[1][s], tap_instr[1][s]);
+  logic [63:0] dbg_red;
+  always_comb for (int r = 0; r < 64; r++) dbg_red[r] = u_engine.ep_cls[r] == CLS_REDUCTION;
+  // os opacos do laço se refazem em até 3 iterações, FP incluído? (medição da H4)
+  logic dbg_refaz;
+  if (PRE) begin : g_dbg assign dbg_refaz = u_engine.u_lct.g_pre.ok[1] && !u_engine.u_lct.g_pre.no; end
+  else begin : g_dbg0 assign dbg_refaz = 1'b0; end
   // +stuev: uma linha por mudança de estado do controlador
   logic ev; initial ev = $test$plusargs("stuev");
   logic [3:0] fs_q; logic sq_q;
   always_ff @(posedge clk) if (ev) begin
+    if (u_engine.rej_op) for (int r = 0; r < 64; r++) if (u_engine.cls[r] == CLS_OPAQUE)
+      $display("EV %0d OPACO head=%x len=%0d r%0d exp=%b other=%b sbad=%b red=%0d refaz=%b", cyc, u_engine.head, u_engine.body_len, r, u_engine.u_lct.exp[r] | u_engine.u_lct.redexp[r], u_engine.u_lct.other[r], r < 32 ? u_engine.u_lct.sbad[r[4:0]] : 1'b1, u_engine.u_lct.op[r[4:0]], dbg_refaz);
+    if (u_engine.squash && u_engine.sq_cause == SQ_REG) begin
+      for (int r = 0; r < 64; r++) if (u_engine.u_lct.s_exp[r] && u_engine.u_lct.h_wr[r] && !u_engine.u_lct.is_stride[r]) $display("EV %0d DESVIO head=%x r%0d mudou no head cls=%0d", cyc, u_engine.head, r, u_engine.ep_cls[r]);
+      if (u_engine.u_lct.dev) $display("EV %0d DESVIO head=%x dev naodisp=%x red=%x", cyc, u_engine.head, u_engine.u_lct.s_exp & ~u_engine.u_lct.avail, dbg_red);
+      if (u_engine.stride_bad) $display("EV %0d DESVIO head=%x stride", cyc, u_engine.head);
+    end
+    if (u_engine.violation) $display("EV %0d CONFLITO head=%x falta=%0d lag=%0d linha=%x mask=%x", cyc, u_engine.head, {u_engine.need, 5'd0}, {u_engine.u_forker.lag, 5'd0}, {u_engine.g_rs.u_tracker.s2_line, 6'd0}, u_engine.g_rs.u_tracker.s2_mask);
     if (u_engine.snap_start) $display("EV %0d ROLOU W=%0d head=%x", cyc, u_engine.pre_w, u_engine.head);
     if (u_engine.s_start)    $display("EV %0d PARTIU h_ep=%0d", cyc, u_engine.h_ep);
     if (u_engine.stride_bad) $display("EV %0d REGERRADO pst=%0d s_pc=%x", cyc, u_engine.u_forker.pst, pc[1]);
@@ -142,9 +176,19 @@ module stu_nax #(
     if (ev && u_engine.squash) $display("EV %0d SQUASH causa=%0d head=%x h=%0d s=%0d", cyc, u_engine.sq_cause, u_engine.head, u_engine.h_count, u_engine.s_count);
     if (ev && u_engine.commit) $display("EV %0d COMMIT head=%x h=%0d s=%0d spc=%x", cyc, u_engine.head, u_engine.h_count, u_engine.s_count, pc[1]);
     if (ev && u_engine.u_profit.g2_v) $display("EV %0d GANHO head=%x sq=%b n=%0d cpi=%0d T=%0d d=%0d bal=%0d", cyc, u_engine.u_profit.g_head, u_engine.u_profit.g_sq, u_engine.u_profit.g2_w / (u_engine.u_profit.g1_cpi + 30'(u_engine.u_profit.g1_cpi == 0)), u_engine.u_profit.g1_cpi, u_engine.u_profit.g2_c, u_engine.u_profit.g_diff, u_engine.u_profit.g.bal);
+    if (ev && u_engine.trip_v) $display("EV %0d VOLTAS head=%x t=%0d antes=%0d conf=%b exit=%b", cyc, u_engine.head, u_engine.trip, u_engine.u_profit.c.trip, u_engine.u_profit.c.tconf, u_engine.loop_exit);
+    if (ev && (u_engine.u_profit.w || u_engine.u_profit.g3_v) && u_engine.u_profit.tab[u_engine.u_profit.wi][u_engine.u_profit.ww].v && u_engine.u_profit.tab[u_engine.u_profit.wi][u_engine.u_profit.ww].tag != u_engine.u_profit.tg(u_engine.u_profit.wa))
+      $display("EV %0d EXPULSA set=%0d tag=%x por head=%x bal=%0d trip=%0d", cyc, u_engine.u_profit.wi, u_engine.u_profit.tab[u_engine.u_profit.wi][u_engine.u_profit.ww].tag, u_engine.u_profit.wa, $signed(u_engine.u_profit.tab[u_engine.u_profit.wi][u_engine.u_profit.ww].bal), u_engine.u_profit.tab[u_engine.u_profit.wi][u_engine.u_profit.ww].trip);
     if (ev && u_engine.unprofitable) $display("EV %0d NAOLUCRA head=%x", cyc, u_engine.head);
     if (ev && fs_q != u_engine.u_forker.state) $display("EV %0d st=%0d head=%x len=%0d k=%0d it=%0d h=%0d s=%0d sfrz=%b soft=%b%b hard=%b%b", cyc, u_engine.u_forker.state, u_engine.head, u_engine.body_len,
       u_engine.k_iters, u_engine.iters, u_engine.h_count, u_engine.s_count, frozen[1], u_engine.trk_soft, bsoft, u_engine.trk_hard, bhard);
+  end
+  // +stulx: contexto e disponibilidade do worker, a cada mudança
+  logic lx; initial lx = $test$plusargs("stulx");
+  logic [8:0] lx_q; wire [8:0] lx_n = {ctx_ok, spec[1], frozen[1], idle[1], wake[1], quiet[1], u_engine.ok, u_engine.judge, irq[0]};
+  always_ff @(posedge clk) begin
+    lx_q <= lx_n;
+    if (lx && lx_q[8:1] != lx_n[8:1]) $display("LX %0d ctx_ok=%b spec=%b frozen=%b idle=%b wake=%b quiet=%b ok=%b judge=%b irq=%b", cyc, ctx_ok, spec[1], frozen[1], idle[1], wake[1], quiet[1], u_engine.ok, u_engine.judge, irq[0]);
   end
   // +studb=N: tráfego da L1D nos 400 ciclos a partir de N
   int db; initial if (!$value$plusargs("studb=%d", db)) db = 0;
@@ -161,13 +205,13 @@ module stu_nax #(
   line_t      dr_line;
   logic [2:0] dr_dw;
   assign dr_addr = 64'({dr_line, dr_dw, 3'd0});
-  stu_l1_buffer #(.DEPTH(WRITE_DEPTH), .SOFT(WRITE_DEPTH/2), .HARD(WRITE_DEPTH*11/16), .OWN(OWN)) u_buffer (
-    .clk, .rst, .commit_in(commit), .squash_in(flush), .discard_in(discard),
+  stu_l1_buffer #(.DEPTH(WRITE_DEPTH), .SOFT(WRITE_DEPTH/2), .HARD(WRITE_DEPTH*11/16), .OWN(OWN), .HDR(HDR)) u_buffer (
+    .clk, .rst, .commit_in(commit), .squash_in(flush), .discard_in(discard), .dr_head_out(dr_head),
     .st_valid_in(sb_valid), .st_ready_out(sb_ready), .st_line_in(sb_addr[6 +: LINE_W]), .st_dw_in(sb_addr[5:3]),
     .st_strb_in(sb_strb), .st_data_in(sb_data),
     .ld_valid_in(lk_valid), .ld_line_in({lk_addr[1][6 +: LINE_W], lk_addr[0][6 +: LINE_W]}), .ld_dw_in({lk_addr[1][5:3], lk_addr[0][5:3]}),
     .ld_strb_in(lk_strb), .ld_mask_out(lk_mask), .ld_own_out(lk_own[1]), .ld_data_out(lk_data), .ld_redo_out(lk_redo),
-    .h_st_line_in(h_st_addr[6 +: LINE_W]), .h_st_hold_out(h_st_hold),
+    .h_st_line_in(h_st_addr[6 +: LINE_W]), .h_st_hold_out(h_st_hold), .h_st_v_in(st_valid[0]), .h_st_done_in(sts[0].st_line),
     .dr_valid_out(dr_valid), .dr_own_out(dr_own), .dr_line_out(dr_line), .dr_dw_out(dr_dw), .dr_strb_out(dr_strb), .dr_data_out(dr_data),
     .dr_ready_in(dr_ready), .dr_ack_in(dr_ack), .dr_redo_in(dr_redo),
     .soft_full_out(bsoft), .hard_full_out(bhard), .overflow_out(bover), .spec_empty_out(spec_empty), .comm_empty_out(comm_empty)

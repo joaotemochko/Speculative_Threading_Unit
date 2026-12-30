@@ -31,8 +31,10 @@ module stu_fork_controller (
   input  wire                      ok_in, judge_in,
   input  wire  [stu_pkg::NW-1:0]   k_in, h_ep_in,     // iterações do head: pedidas / já feitas
   input  wire                      h_half_in,         // head passou da metade da iteração
+  input  wire                      s_left_in,         // o especulativo saiu do laço: para onde estiver
   input  wire                      s_near_in,         // falta pouco para a fronteira do especulativo
   input  wire  [25:0]              chunk_in,
+  input  wire  [stu_pkg::LGW-1:0]  lag_in,            // distância a manter atrás do head (repasse de RAW)
   output logic                     arming_out,
   output logic                     tracking_out, resume_out, drop_out,
   output logic                     reject_l0_out, reject_opaque_out,
@@ -72,6 +74,7 @@ module stu_fork_controller (
   output stu_pkg::addr_t           h_go_pc_out,
   output logic [15:0]              h_cnt_out,
   output logic [15:0]              s_cnt_out,
+  output logic                     s_hold_out,
   output logic                     s_stop_out, s_halt_out, s_grab_out, s_drop_out, s_go_out
 );
   import stu_pkg::*;
@@ -172,7 +175,7 @@ module stu_fork_controller (
         // cheio, ou head da metade para o fim da última iteração (outra não daria tempo):
         // fecha o chunk na próxima fronteira
         s_stop_out = soft_full_in || (h_ep_in + 1'b1 >= k_in && h_half_in);
-        s_halt_out = hard_full_in;
+        s_halt_out = s_left_in || hard_full_in;
         if (pst == P_ROLL) begin
           s_stop_out = 1'b1;
           if (s_calm && !squash_out) begin snap_start_out = 1'b1; flush_out = 1'b1; end
@@ -184,18 +187,18 @@ module stu_fork_controller (
         end
       end
       S_JOIN: begin
-        s_stop_out = 1'b1; s_halt_out = hard_full_in;
+        s_stop_out = 1'b1; s_halt_out = s_left_in || hard_full_in;
         verify_start_out = h_calm && comm_empty_in && !squash_out;
       end
       S_VERIFY: begin
-        s_stop_out = 1'b1; s_halt_out = hard_full_in;
+        s_stop_out = 1'b1; s_halt_out = s_left_in || hard_full_in;
         if (!ctx_busy_in && final_v && !squash_out) begin
           commit_out = 1'b1; copy_start_out = 1'b1; copy_join_out = 1'b1; copy_fork_out = chain;
         end
       end
       S_WAITS: begin
         // o head está parado: se a fronteira está longe, aceita o que já foi feito e ele termina a iteração
-        s_stop_out = 1'b1; s_halt_out = hard_full_in || h_irq_in || !s_near_in || swait[8];
+        s_stop_out = 1'b1; s_halt_out = s_left_in || hard_full_in || h_irq_in || !s_near_in || swait[8];
         verify_start_out = s_calm && !squash_out;
       end
       S_MERGE: if (merge_done) begin
@@ -214,6 +217,18 @@ module stu_fork_controller (
     end
   end
   assign epoch_start_out = go;
+
+  // Repasse de RAW: o especulativo só despacha se o head já está 'lag' instruções adiante; o
+  // valor escrito chega pela coerência. Com o head parado não há mais o que esperar.
+  logic [LGW-1:0] lag;
+  always_ff @(posedge clk or posedge rst)
+    if (rst) begin lag <= '0; s_hold_out <= 1'b0; end
+    else begin
+      if (go) lag <= lag_in;
+      s_hold_out <= go ? (lag_in != '0) :
+                    (state == S_RUN) && !squash_out && !h_frozen_in && !s_halt_out && (lag != '0) &&
+                    (h_count < 24'(s_count) + 24'({lag, 5'd0}));
+    end
 
   always_ff @(posedge clk or posedge rst) begin
     if (rst) begin

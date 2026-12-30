@@ -43,6 +43,8 @@ module stu_memory_tracker #(
 
   output logic              soft_full_out,
   output logic              hard_full_out,
+  input  wire  [stu_pkg::LGW-1:0] pos_in,  // instruções efetivadas pelo especulativo, /32
+  output logic [stu_pkg::LGW-1:0] pos_out, // com violation_out: onde ele estava quando leu o dado
   output logic              violation_out
 );
   localparam int IW = $clog2(DEPTH);
@@ -58,6 +60,7 @@ module stu_memory_tracker #(
   stu_pkg::line_t    tag   [DEPTH];
   gmask_t            rmask [DEPTH];
   gmask_t            wmask [DEPTH];
+  logic [stu_pkg::LGW-1:0] pos [DEPTH];
   logic [DEPTH-1:0]  used;
   logic [IW:0]       count;
 
@@ -98,12 +101,12 @@ module stu_memory_tracker #(
     end
 
   always_comb begin
-    violation_out = 1'b0;
+    violation_out = 1'b0; pos_out = '0;
     if (active_in) begin
       if (over_q) violation_out = 1'b1;
       if (s2_v) begin
         for (int e = 0; e < DEPTH; e++)
-          if (used[e] && tag[e] == s2_line && (rmask[e] & s2_mask) != '0) violation_out = 1'b1;
+          if (used[e] && tag[e] == s2_line && (rmask[e] & s2_mask) != '0) begin violation_out = 1'b1; pos_out = pos_out | pos[e]; end
       end
     end
   end
@@ -137,6 +140,8 @@ module stu_memory_tracker #(
     assign r0   = used[e] ? rmask[e] : '0;
     assign w0   = !OWN_W ? '0 : (used[e] ? wmask[e] : '0) | (t_we ? t_mask : '0);
     always_ff @(posedge clk) if ((t_we || l_we) && !used[e]) tag[e] <= t_we ? t_line : l_line;
+    // a última leitura que trouxe byte novo: é a melhor aposta de quem leu o byte em conflito
+    always_ff @(posedge clk) if (l_we && (!used[e] || (l_mask & ~rmask[e] & ~w0) != '0)) pos[e] <= pos_in;
     always_ff @(posedge clk) if (t_we || l_we) begin
       wmask[e] <= w0;
       rmask[e] <= r0 | (l_we ? (l_mask & ~w0) : '0);

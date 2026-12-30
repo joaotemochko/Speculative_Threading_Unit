@@ -48,15 +48,19 @@ module stu_context_manager (
 );
   import stu_pkg::*;
 
-  reg_t        pred [32];
+  // [0:31] inteiros; [32:43] fs0-fs11, os únicos FP que podem ser Stride (de passo 0)
+  localparam int NP = 32 + NFS;
+  function automatic logic [5:0] pix(input ridx_t r); pix = r[5] ? {2'b10, fs_idx(r)} : r; endfunction
+  function automatic logic       pok(input ridx_t r); pok = !r[5] || is_fs(r); endfunction
+  reg_t        pred [NP];
   logic [63:0] desync, todo, todo_n;
   logic        is_verify, is_join, is_fork, is_snap;
   logic  [1:0] p_we;                          // valor inicial a conferir
   assign desync_out = desync;
 
-  for (genvar r = 0; r < 32; r++) begin : g_pred
+  for (genvar r = 0; r < NP; r++) begin : g_pred
     logic [1:0] we;
-    assign we = {p_we[1] && rf_wa_out[1] == 6'(r), p_we[0] && rf_wa_out[0] == 6'(r)};
+    assign we = {p_we[1] && pok(rf_wa_out[1]) && pix(rf_wa_out[1]) == 6'(r), p_we[0] && pok(rf_wa_out[0]) && pix(rf_wa_out[0]) == 6'(r)};
     always_ff @(posedge clk) if (|we) pred[r] <= we[1] ? s_wd_out[1] : s_wd_out[0];
   end
 
@@ -145,7 +149,7 @@ module stu_context_manager (
                                                class_in[q_r[p]] == CLS_STRIDE || class_in[q_r[p]] == CLS_OPAQUE);
       end
       if (is_snap) base[p] = (ep_class_in[q_r[p]] == CLS_REDUCTION) ? red_identity(ep_op_in[i]) : q_s[p];
-      bad[p]      = q_v[p] && is_verify && (q_h[p] != pred[i]);
+      bad[p]      = q_v[p] && is_verify && (q_h[p] != pred[pix(q_r[p])]);
     end
 
   always_ff @(posedge clk or posedge rst) begin

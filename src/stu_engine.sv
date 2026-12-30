@@ -15,13 +15,15 @@ module stu_engine #(
   parameter int PRED_DEPTH  = 64,
   parameter int READ_DEPTH  = 64,
   parameter bit TRIP        = 1'b1,    // prevê o total de voltas do laço
-  parameter bit PRE         = 1'b1,    // pré-rolagem: refaz registradores opacos rodando antes as últimas iterações
+  parameter bit PRE         = 1'b0,    // pré-rolagem: refaz registradores opacos rodando antes as últimas iterações
   parameter bit OWN_W       = 1'b1,    // read-set com máscara de escrita (0: os loads já vêm sem os bytes próprios)
+  parameter bit RS_SRAM     = 1'b0,    // read-set em SRAM (stu_read_set); exige OWN_W = 0
   parameter int GRAN        = 1        // bytes por bit das máscaras do read-set
 )(
   input  wire                      clk,
   input  wire                      rst,
   input  wire                      enable_in,
+  input  wire                      role_new_in,     // outro hart virou o head: esquece o laço em curso
   input  wire                      compose_en_in,   // 0 = ablação: cópia completa, sem reduções
   input  wire                      warm_en_in,      // 1 = permite L1 (só faz sentido com cache compartilhada)
 
@@ -61,7 +63,7 @@ module stu_engine #(
     end
   end
 
-  logic  [TW-1:0] h_ret, s_ret, h_unsafe, accept, proven, iter_end, learn;
+  logic  [TW-1:0] h_ret, s_ret, h_unsafe, accept, proven, short_l, iter_end, learn;
   addr_t [TW-1:0] h_npc;
   for (genvar s = 0; s < TW; s++) begin : g_filter
     assign h_ret[s] = h_tap[s].valid;
@@ -79,7 +81,7 @@ module stu_engine #(
   logic [15:0]   body_len, iters, s_count, h_cnt;
   logic          arming, tracking, resume, drop, rej_l0, rej_op, ok, judge, rejected, cand_proven, unprofitable, had_commit;
   logic [NW-1:0] h_ep;
-  logic          s_near, h_half;
+  logic          s_near, h_half, s_left, far;
   logic [NW-1:0] k_iters, k_ep;                // K sugerido / da época que está sendo aberta
   logic          trip_v;
   logic [15:0]   trip;
@@ -99,6 +101,8 @@ module stu_engine #(
   logic          verify_start, copy_start, copy_join, copy_fork, ctx_busy, verify_ok;
   logic          epoch_cyc, serial_cyc, cyc_fork, cyc_commit, cyc_par;
   logic [23:0]   h_count;
+  logic          s_hold;
+  logic [LGW-1:0] lag, v_pos, need;          // atraso aprendido / onde o especulativo leu / quanto faltou
   logic          h_stop, h_go, s_stop, s_halt, s_grab, s_drop, s_go;
   logic          trk_soft, trk_hard, buf_soft, buf_hard, buf_over, discard, spec_empty, comm_empty, stale;
   logic [4:0]    ep_fflags;
@@ -107,10 +111,10 @@ module stu_engine #(
   reg_t  [1:0]   h_wd, s_wd;
 
   stu_loop_detector u_loops (
-    .clk, .rst, .h_tap_in(h_tap), .s_tap_in(s_tap_c), .epoch_start_in(epoch_start), .commit_in(commit), .unsafe_in(h_unsafe), .accept_in(accept), .proven_in(proven), .cand_proven_in(cand_proven), .tracking_in(tracking), .arming_in(arming),
-    .drop_in(drop | (rejected & tracking & cand_v)), .resume_in(resume), .h_refill_in(h_refill),
+    .clk, .rst, .h_tap_in(h_tap), .s_tap_in(s_tap_c), .epoch_start_in(epoch_start), .commit_in(commit), .unsafe_in(h_unsafe), .accept_in(accept), .proven_in(proven), .short_in(short_l), .cand_proven_in(cand_proven), .tracking_in(tracking), .arming_in(arming),
+    .drop_in(drop | role_new_in | (rejected & tracking & cand_v)), .resume_in(resume), .h_refill_in(h_refill),
     .cand_v_out(cand_v), .trained_out(trained), .partial_out(partial), .head_out(head), .bpc_out(bpc),
-    .body_len_out(body_len), .iters_out(iters), .h_ep_out(h_ep), .h_half_out(h_half), .s_near_out(s_near), .trip_v_out(trip_v), .trip_out(trip), .unsafe_out(body_unsafe), .missy_out(missy),
+    .body_len_out(body_len), .iters_out(iters), .h_ep_out(h_ep), .h_half_out(h_half), .s_near_out(s_near), .s_left_out(s_left), .far_out(far), .trip_v_out(trip_v), .trip_out(trip), .unsafe_out(body_unsafe), .missy_out(missy),
     .exit_out(loop_exit), .new_loop_out(new_loop), .iter_end_out(iter_end), .learn_out(learn),
     .iter_good_out(iter_good), .iter_first_out(iter_first), .iter_second_out(iter_second)
   );
@@ -136,9 +140,9 @@ module stu_engine #(
   end
 
   stu_profit_predictor #(.DEPTH(PRED_DEPTH), .TARGET_LEN(TARGET_LEN), .MIN_LEN(MIN_LEN), .TRIP(TRIP)) u_profit (
-    .clk, .rst, .query_in(h_npc), .accept_out(accept), .proven_out(proven), .cand_proven_out(cand_proven),
+    .clk, .rst, .query_in(h_npc), .accept_out(accept), .proven_out(proven), .short_out(short_l), .cand_proven_out(cand_proven),
     .head_in(head), .body_len_in(body_len), .iters_in(iters), .trained_in(trained), .cand_v_in(cand_v),
-    .pre_in(pre), .ok_out(ok), .judge_out(judge), .k_out(k_iters), .chunk_out(chunk),
+    .pre_in(pre), .ok_out(ok), .judge_out(judge), .k_out(k_iters), .chunk_out(chunk), .lag_out(lag), .need_in(need),
     .new_loop_in(new_loop), .trip_v_in(trip_v), .trip_in(trip), .epoch_start_in(epoch_start), .had_commit_in(had_commit), .reject_in(rej_l0 | rej_op),
     .commit_in(commit), .squash_in(squash), .cause_in(sq_cause), .timeout_in(timeout), .sync_body_in(sync_body),
     .epoch_cyc_in(epoch_cyc), .serial_cyc_in(serial_cyc), .h_ret_in(h_ret),
@@ -164,14 +168,27 @@ module stu_engine #(
     .h_we_out(h_we), .s_we_out(s_we), .rf_wa_out(rf_wa), .h_wd_out(h_wd), .s_wd_out(s_wd)
   );
 
-  stu_memory_tracker #(.DEPTH(READ_DEPTH), .GRAN(GRAN), .OWN_W(OWN_W), .SOFT(READ_DEPTH*5/8), .HARD(READ_DEPTH*7/8)) u_tracker (
-    .clk, .rst, .clear_in(epoch_start | s_start), .active_in(epoch_active),
-    .ld_valid_in(!rolling && sts_in[WORKER].ld_v && sts_in[WORKER].spec), .st_valid_in(!rolling && sts_in[WORKER].st_v && sts_in[WORKER].spec),
-    .ld_line_in(sts_in[WORKER].ld_line), .st_line_in(sts_in[WORKER].st_line),
-    .ld_mask_in(sts_in[WORKER].ld_mask), .st_mask_in(sts_in[WORKER].st_mask),
-    .m_valid_in, .m_line_in, .m_mask_in,
-    .soft_full_out(trk_soft), .hard_full_out(trk_hard), .violation_out(violation)
-  );
+  if (RS_SRAM && !OWN_W) begin : g_rs
+    stu_read_set #(.DEPTH(READ_DEPTH), .GRAN(GRAN), .SOFT(READ_DEPTH*5/8), .HARD(READ_DEPTH*7/8)) u_tracker (
+      .clk, .rst, .clear_in(epoch_start | s_start), .active_in(epoch_active),
+      .ld_valid_in(!rolling && sts_in[WORKER].ld_v && sts_in[WORKER].spec),
+      .ld_line_in(sts_in[WORKER].ld_line),
+      .ld_mask_in(sts_in[WORKER].ld_mask),
+      .m_valid_in, .m_line_in, .m_mask_in,
+      .pos_in((|s_count[15:LGW+5]) ? '1 : s_count[5 +: LGW]), .pos_out(v_pos),
+      .soft_full_out(trk_soft), .hard_full_out(trk_hard), .violation_out(violation)
+    );
+  end else begin : g_rs
+    stu_memory_tracker #(.DEPTH(READ_DEPTH), .GRAN(GRAN), .OWN_W(OWN_W), .SOFT(READ_DEPTH*5/8), .HARD(READ_DEPTH*7/8)) u_tracker (
+      .clk, .rst, .clear_in(epoch_start | s_start), .active_in(epoch_active),
+      .ld_valid_in(!rolling && sts_in[WORKER].ld_v && sts_in[WORKER].spec), .st_valid_in(!rolling && sts_in[WORKER].st_v && sts_in[WORKER].spec),
+      .ld_line_in(sts_in[WORKER].ld_line), .st_line_in(sts_in[WORKER].st_line),
+      .ld_mask_in(sts_in[WORKER].ld_mask), .st_mask_in(sts_in[WORKER].st_mask),
+      .m_valid_in, .m_line_in, .m_mask_in,
+      .pos_in((|s_count[15:LGW+5]) ? '1 : s_count[5 +: LGW]), .pos_out(v_pos),
+      .soft_full_out(trk_soft), .hard_full_out(trk_hard), .violation_out(violation)
+    );
+  end
 
   stu_validator u_validator (
     .active_in(epoch_active), .warm_in(warm), .violation_in(violation | buf_over), .deviation_in(deviation),
@@ -185,7 +202,7 @@ module stu_engine #(
     .cand_v_in(cand_v), .trained_in(trained && trained_q), .partial_in(partial), .unsafe_in(body_unsafe), .missy_in(missy),
     .pre_ok_in(pre_ok), .pre_no_in(pre_no), .pre_w_in(pre_w_l), .k_next_in(k_iters),
     .snap_start_out(snap_start), .pre_out(pre), .rolling_out(rolling), .pre_w_out(pre_w), .s_start_out(s_start), .s_cnt_out(s_cnt),
-    .opaque_in(opaque), .head_in(head), .ok_in(ok), .judge_in(judge), .k_in(k_ep), .h_ep_in(h_ep), .h_half_in(h_half), .s_near_in(s_near), .chunk_in(chunk),
+    .opaque_in(opaque), .head_in(head), .ok_in(ok), .judge_in(judge), .k_in(k_ep), .h_ep_in(h_ep), .h_half_in(h_half), .s_near_in(s_near), .s_left_in(s_left), .chunk_in(chunk), .lag_in(lag), .s_hold_out(s_hold),
     .arming_out(arming), .tracking_out(tracking), .resume_out(resume), .drop_out(drop),
     .reject_l0_out(rej_l0), .reject_opaque_out(rej_op), .ctx_ok_in,
     .h_frozen_in(sts_in[MASTER].frozen), .h_quiet_in(sts_in[MASTER].quiet), .h_irq_in(sts_in[MASTER].irq),
@@ -205,6 +222,8 @@ module stu_engine #(
     .h_stop_out(h_stop), .h_go_out(h_go), .h_go_pc_out(h_go_pc), .h_cnt_out(h_cnt),
     .s_stop_out(s_stop), .s_halt_out(s_halt), .s_grab_out(s_grab), .s_drop_out(s_drop), .s_go_out(s_go)
   );
+  // o head escreveu em h_count o que foi lido em v_pos
+  assign need = (|h_count[23:LGW+5]) ? '1 : (h_count[5 +: LGW] > v_pos) ? h_count[5 +: LGW] - v_pos : '0;
   assign epoch_start_out = epoch_start | s_start;     // s_start: o que o especulativo fez até aqui não conta
   assign commit_out      = commit;
   assign squash_out      = squash;
@@ -249,6 +268,7 @@ module stu_engine #(
       ctl_out[c].head_v     = cand_v;
       ctl_out[c].head       = head;
       ctl_out[c].bpc        = bpc;
+      ctl_out[c].far        = far;
       ctl_out[c].rf_ra      = rf_ra;
       ctl_out[c].rf_wa      = rf_wa;
       ctl_out[c].wbuf_empty = comm_empty;
@@ -263,6 +283,7 @@ module stu_engine #(
     ctl_out[MASTER].fp_dirty = commit && ((written[63:32] != '0) || (ep_fflags != '0));
     ctl_out[WORKER].stop_en   = s_stop;
     ctl_out[WORKER].exit_stop = 1'b1;
+    ctl_out[WORKER].hold      = s_hold;
     ctl_out[WORKER].halt      = s_halt;
     ctl_out[WORKER].grab      = s_grab;
     ctl_out[WORKER].drop      = s_drop;

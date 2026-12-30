@@ -11,14 +11,17 @@ argv = sys.argv[:]; sys.argv = [argv[0], "none"] + [x for x in argv[2:] if x.sta
 _s = open(__file__.rsplit("/", 1)[0] + "/flow.py").read(); exec(_s[:_s.index("def load()")])
 CMD = argv[1]; ARG = argv[2:]; ONLY = ARG[ARG.index("--only") + 1].split(",") if "--only" in ARG else None
 OUT = ROOT + "/build/syn_nax"; os.makedirs(OUT + "/v.src", exist_ok=True); os.makedirs(OUT + "/v", exist_ok=True)
-KIDS = "context_manager fork_controller live_in_table loop_detector memory_tracker perf_counters profit_predictor l1_buffer".split()
-P = {k: ("v", "stu_" + k, {}, []) for k in KIDS if k not in ("memory_tracker", "l1_buffer")}
+KIDS = "context_manager fork_controller live_in_table loop_detector memory_tracker perf_counters profit_predictor l1_buffer read_set".split()
+P = {k: ("v", "stu_" + k, {}, []) for k in KIDS if k not in ("memory_tracker", "l1_buffer", "read_set")}
 P["engine"] = ("v", "stu_engine", {}, ["stu_" + k for k in KIDS])
 P["live_in_table_nopre"] = ("v", "stu_live_in_table", dict(PRE=0), [])
 P["tap_decode"] = ("v", "stu_tap_decode", {}, [])
 for d in (64, 32):
     for g in (1, 4, 8): P[f"tracker{d}_g{g}"] = ("v", "stu_memory_tracker", dict(DEPTH=d, SOFT=d * 5 // 8, HARD=d * 7 // 8, GRAN=g), [])
-for d, g in ((64, 1), (64, 4), (32, 4)): P[f"tracker{d}_g{g}_nw"] = ("v", "stu_memory_tracker", dict(DEPTH=d, SOFT=d * 5 // 8, HARD=d * 7 // 8, GRAN=g, OWN_W=0), [])
+for d, g in ((128, 1), (128, 2), (64, 1), (64, 2), (64, 4), (32, 4)): P[f"tracker{d}_g{g}_nw"] = ("v", "stu_memory_tracker", dict(DEPTH=d, SOFT=d * 5 // 8, HARD=d * 7 // 8, GRAN=g, OWN_W=0), [])
+P["profit_predictor32"] = ("v", "stu_profit_predictor", dict(DEPTH=32), [])
+P["role_glue"] = ("v", "stu_role_glue", {}, [])
+P["read_set_sram"] = ("v", "stu_read_set", {}, [])
 for d in (32, 16):
     P[f"buffer{d}_sram"] = ("v", "stu_l1_buffer", dict(DEPTH=d, SOFT=d // 2, HARD=max(d - 10, d * 5 // 8)), [])
     P[f"buffer{d}_ff"] = P[f"buffer{d}_sram"]
@@ -26,7 +29,7 @@ BIG |= {k for k in P if k.startswith("buffer")}
 
 def fe():
     src = []
-    for f in [f"{ROOT}/src/stu_{m}.sv" for m in ["pkg"] + KIDS + ["safety_filter", "validator", "tap_decode", "engine"]]:
+    for f in [f"{ROOT}/src/stu_{m}.sv" for m in ["pkg"] + KIDS + ["safety_filter", "validator", "tap_decode", "engine"]] + [ROOT + "/syn/role_glue.sv"]:
         x = open(f).read(); src.append(f"{OUT}/v.src/{os.path.basename(f)}"); open(src[-1], "w").write(x)
     subprocess.run([SV2V, "-DSYNTHESIS", "-DSTU_TAPS=2", "-DSTU_PA=32", "-w", OUT + "/v"] + src, check=True)
 
@@ -88,7 +91,7 @@ if CMD == "sta":
         m = re.search(r"([\d.]+)\s+data arrival time", o); print(f"{k:18} reg-reg {m.group(1) if m else '?'} ns", re.findall(r"point: (\S+)", o)[:2], flush=True)
 if CMD == "area":
     j = load(); A = lambda k: j[k]["area"] + sram(j[k]); tot = 0
-    for k, n in [(m, 1) for m in "fork_controller perf_counters loop_detector engine context_manager live_in_table profit_predictor tracker64_g4_nw buffer32_sram".split()] + [("tap_decode", 4)]:
+    for k, n in [(m, 1) for m in "role_glue fork_controller perf_counters loop_detector engine context_manager live_in_table_nopre profit_predictor read_set_sram buffer32_sram".split()] + [("tap_decode", 4)]:
         tot += n * A(k); print(f"{k:20}{n * A(k):10.0f} um2")
     pair = {w: A(f"nax:{w}:NaxRiscv") + A(f"nax:{w}:NaxRiscv_1") for w in ("base", "stu")}; h = pair["stu"] - pair["base"]
     print(f"STU {tot:.0f} + ganchos {h:.0f} = {100 * (tot + h) / pair['base']:.2f} % do par de NaxRiscv ({pair['base']:.0f} um2, sem L2)")

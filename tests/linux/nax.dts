@@ -1,0 +1,15 @@
+/dts-v1/;
+/ {
+  #address-cells = <2>; #size-cells = <2>; compatible = "naxriscv,stu"; model = "NaxRiscv + STU";
+  chosen { bootargs = "BOOTARGS"; linux,initrd-start = <0x0 0x81100000>; linux,initrd-end = <0x0 INITRD_END>; };
+  cpus {
+    #address-cells = <1>; #size-cells = <0>; timebase-frequency = <100000000>;
+    cpu0: cpu@0 { device_type = "cpu"; reg = <0>; compatible = "riscv"; riscv,isa = "rv64imafdc"; riscv,isa-base = "rv64i"; riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "zicsr", "zifencei", "zicntr"; mmu-type = "riscv,sv39"; status = "okay";
+      l0: interrupt-controller { #interrupt-cells = <1>; interrupt-controller; compatible = "riscv,cpu-intc"; }; };
+    cpu1: cpu@1 { device_type = "cpu"; reg = <1>; compatible = "riscv"; riscv,isa = "rv64imafdc"; riscv,isa-base = "rv64i"; riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "zicsr", "zifencei", "zicntr"; mmu-type = "riscv,sv39"; status = "okay";
+      l1: interrupt-controller { #interrupt-cells = <1>; interrupt-controller; compatible = "riscv,cpu-intc"; }; };
+  };
+  memory@80000000 { device_type = "memory"; reg = <0x0 0x80000000 0x0 0x4000000>; };
+  reserved-memory { #address-cells = <2>; #size-cells = <2>; ranges; fw@80000000 { reg = <0x0 0x80000000 0x0 0x200000>; no-map; }; };
+  soc { #address-cells = <2>; #size-cells = <2>; compatible = "simple-bus"; ranges; };
+};
